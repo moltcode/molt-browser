@@ -3,6 +3,7 @@ const show = (id, on) => ($(id).hidden = !on);
 
 // Popup actions run in the service worker; errors come back as text.
 const actionError = { account: null, connect: null, update: null };
+let authCopyAttempt;
 
 async function act(molt, slot, extra = {}) {
   actionError[slot] = null;
@@ -70,8 +71,14 @@ async function render() {
   show("sign-out", signedIn);
   for (const p of ["google", "apple", "dev"]) show(`auth-${p}`, choosing && au.providers.includes(p));
   show("auth-waiting", !!au?.signingIn);
-  if (au?.signingIn && au.code) detail("auth-waiting", "When Molt Auth asks for a code, enter ", au.code, ". It shows only here.");
-  else $("auth-waiting").textContent = au?.signingIn ? "Waiting for Molt Auth…" : "";
+  const code = au?.signingIn ? au.code || "" : "";
+  if ($("auth-code").textContent !== code) {
+    authCopyAttempt = undefined;
+    $("auth-code").textContent = code;
+    $("auth-copy-status").textContent = "";
+  }
+  show("auth-code-row", !!code);
+  $("auth-waiting-text").textContent = code ? "Enter this code when Molt Auth asks for it." : "Waiting for Molt Auth…";
   show("auth-reopen", !!au?.signingIn);
   show("auth-cancel", (!!au?.required && !au?.direct) || !!au?.signingIn);
   const accountError = actionError.account || au?.error || null;
@@ -126,6 +133,19 @@ async function render() {
 $("sign-in").onclick = () => act("sign_in", "account");
 $("sign-out").onclick = () => act("sign_out", "account");
 for (const p of ["google", "apple", "dev"]) $(`auth-${p}`).onclick = () => act("auth_sign_in", "account", { provider: p });
+$("auth-copy").onclick = async () => {
+  const code = $("auth-code").textContent;
+  if (!code) return;
+  const attempt = (authCopyAttempt = Symbol());
+  let feedback;
+  try {
+    await navigator.clipboard.writeText(code);
+    feedback = "Copied.";
+  } catch {
+    feedback = "Couldn’t copy. Select the code to copy it manually.";
+  }
+  if (authCopyAttempt === attempt) $("auth-copy-status").textContent = feedback;
+};
 $("auth-reopen").onclick = () => act("auth_reopen", "account");
 $("auth-cancel").onclick = () => act("auth_cancel", "account");
 $("connect").onclick = () => act("connect", "connect");

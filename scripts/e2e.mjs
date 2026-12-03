@@ -174,6 +174,11 @@ const server = createServer((req, res) => {
 await new Promise((r) => server.listen(0, "127.0.0.1", r));
 const base = `http://127.0.0.1:${server.address().port}`;
 const authServer = createServer((req, res) => {
+  // Keep the sign-in pending until the popup's app code has been checked.
+  if (req.url.startsWith("/v1/sign-in/dev?")) {
+    res.setHeader("content-type", "text/html");
+    return res.end("<title>Molt Auth</title><p>Enter the app code.</p>");
+  }
   let body = "";
   req.on("data", (c) => (body += c));
   req.on("end", () => auth.node(req, res, body));
@@ -563,11 +568,35 @@ try {
   expect(auth.requests.length === 0, "and nothing has reached auth before the person chooses");
   await shot("7-auth-choose");
   const beforeAuth = new Set((await cdp("Target.getTargets")).targetInfos.map((t) => t.targetId));
+  expect(await inPopup(`!document.getElementById("auth-copy")?.getClientRects().length`), "Copy code is hidden before sign-in starts");
   await inPopup(`document.getElementById("auth-dev").click()`);
+  expect(await waitPopup(`!document.getElementById("auth-waiting").hidden &&
+    document.getElementById("auth-waiting").textContent.includes("Enter")`), "the pending sign-in shows an app code");
+  expect(await inPopup(`!!document.getElementById("auth-copy")?.getClientRects().length`), "the sign-in code has a Copy code button");
+  const [[signInId, { code }]] = auth.signIns;
+  // Headless Chrome has a private clipboard. Leave the system clipboard alone
+  // when running this test with a visible window.
+  if (headed) await inPopup(`navigator.clipboard.writeText = async (text) => { window.copiedCode = text; }`);
+  await cdp("Page.bringToFront", {}, popup);
+  const clickCopy = `document.getElementById("auth-copy").click()`;
+  await cdp("Runtime.evaluate", { expression: clickCopy, userGesture: true }, popup);
+  expect(await waitPopup(`document.getElementById("auth-copy-status").textContent === "Copied."`), "the popup confirms the code was copied");
+  if (!headed) {
+    await cdp("Browser.grantPermissions", { origin: `chrome-extension://${extId}`, permissions: ["clipboardReadWrite"] });
+  }
+  const copied = await inPopup(headed ? "window.copiedCode" : "navigator.clipboard.readText()");
+  expect(copied === code, "Copy code writes the exact app code to the clipboard");
+  await shot("10-auth-copy-code");
+  await inPopup(`navigator.clipboard.writeText = async () => { throw new DOMException("Denied", "NotAllowedError"); }`);
+  await inPopup(clickCopy);
+  expect(await waitPopup(`document.getElementById("auth-copy-status").textContent.includes("copy it manually")`), "the popup offers manual copying if clipboard access fails");
+  expect(auth.complete(signInId), "Molt Auth completes the pending sign-in");
   expect(
     await waitPopup(`document.getElementById("account-detail").textContent.includes("sealed@molt.test")`, 60),
     "auth's page finishes, and the poll signs the extension in at auth with its own device"
   );
+  expect(await inPopup(`document.getElementById("auth-code-row").hidden &&
+    !document.getElementById("auth-copy-status").textContent`), "the code and clipboard feedback clear after sign-in");
   for (const t of (await cdp("Target.getTargets")).targetInfos.filter((t) => !beforeAuth.has(t.targetId) && t.type === "page")) {
     await cdp("Target.closeTarget", { targetId: t.targetId }).catch(() => {});
   }

@@ -51,6 +51,8 @@
       code { font: 11px "Fira Code", ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--fill); color: var(--ink-2); padding: 1px 4px; border-radius: 4px; }
       .error { grid-column: 2; margin-top: 8px; padding: 6px 8px; border-radius: 6px; background: var(--err-tint); color: var(--err); font-size: 12px; }
       .waiting, .notice { grid-column: 2; margin-top: 8px; padding: 6px 8px; border-radius: 6px; background: var(--info-tint); color: var(--ink-2); font-size: 12px; }
+      #auth-code-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 4px; }
+      #auth-copy-status:not(:empty) { margin-top: 4px; }
       #auth-waiting b { font: 600 13px "Fira Code", ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: 0.5px; color: var(--ink); white-space: nowrap; }
 
       button {
@@ -110,7 +112,14 @@
           <button id="sign-in" class="solid" hidden>Sign in</button>
           <button id="sign-out" class="outline" hidden>Sign out</button>
         </div>
-        <div id="auth-waiting" class="waiting" hidden></div>
+        <div id="auth-waiting" class="waiting" hidden>
+          <div id="auth-waiting-text"></div>
+          <div id="auth-code-row" hidden>
+            <b id="auth-code"></b>
+            <button id="auth-copy" class="outline" type="button">Copy code</button>
+          </div>
+          <div id="auth-copy-status" role="status"></div>
+        </div>
         <div class="actions">
           <button id="auth-google" class="solid" hidden>Continue with Google</button>
           <button id="auth-apple" class="solid" hidden>Continue with Apple</button>
