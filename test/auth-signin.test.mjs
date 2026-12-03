@@ -298,6 +298,8 @@ test("the popup: the platform's ask offers the providers; a sign-in in flight wa
   assert.equal(waiting.el("account-detail").textContent, "Finish signing in to Molt Auth in the tab that opened.");
   assert.ok(waiting.visible("auth-waiting") && waiting.visible("auth-reopen") && waiting.visible("auth-cancel"));
   assert.ok(!waiting.visible("auth-google"));
+  assert.ok(!waiting.visible("auth-code-row"));
+  assert.equal(waiting.el("auth-waiting-text").textContent, "Waiting for Molt Auth…");
 
   const ended = await renderPopup(popupState({ auth: { required: true, reachable: true, providers: ["google"], signingIn: false, error: "The sign-in expired. Start it again." } }));
   assert.equal(ended.el("account-error").textContent, "The sign-in expired. Start it again.");
@@ -309,7 +311,8 @@ test("the popup: the platform's ask offers the providers; a sign-in in flight wa
   assert.ok(!direct.visible("sign-in") && !direct.visible("auth-cancel"));
 
   const code = await renderPopup(popupState({ auth: { required: true, direct: true, reachable: true, providers: ["google", "apple"], signingIn: true, code: "7K2QF-M9XWD", error: null } }));
-  assert.equal(code.el("auth-waiting").textContent, "When Molt Auth asks for a code, enter 7K2QF-M9XWD. It shows only here.");
+  assert.equal(code.el("auth-code").textContent, "7K2QF-M9XWD");
+  assert.ok(code.visible("auth-code-row"));
   assert.ok(code.visible("auth-waiting") && code.visible("auth-reopen") && code.visible("auth-cancel"));
 
   const plain = await renderPopup(popupState());
