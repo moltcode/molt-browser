@@ -44,8 +44,8 @@ molt-browser click "Create account"
 - **Refs are scoped.** Each printed page is a new generation (`g4:...`);
   refs from earlier output fail with `stale_ref`. Names don't go stale.
 - **Target tab.** After `open`, commands go to that Molt session's tab until
-  it closes or you `release` it. Without one, open a new background tab or
-  pass `--tab ID` from `molt-browser tabs`. The user's foreground tab is
+  it closes or you `release` or `close` it. Without one, open a new background
+  tab or pass `--tab ID` from `molt-browser tabs`. The user's foreground tab is
   never an implicit target. Each Molt session has its own tab, and a tab in
   use by another agent session is refused.
 - **Foreground.** Your tab keeps working when the user switches to it to
@@ -78,7 +78,8 @@ Console and network are recorded while molt-browser is attached to the tab
 - `active_tab` means the user is viewing the target and protects it. Wait
   for them to switch away; pass `--allow-active` only if they asked you to
   share that tab.
-- Run `molt-browser release` when you're done with a tab. Debugging also
+- Run `molt-browser close` to close a tab you opened when you're done with it,
+  or `molt-browser release` to leave it open and detach. Debugging also
   detaches on its own 15 seconds after your last action.
 - Don't submit payments, send messages or delete data without the user's
   explicit go-ahead in this conversation.

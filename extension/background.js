@@ -263,7 +263,7 @@ function withTimeout(promise, ms, code, message) {
   return Promise.race([promise, sleep(ms).then(() => fail(code, message))]);
 }
 
-async function targetTab(params) {
+async function resolveTab(params) {
   const owner = params.session;
   let tab;
   if (params.tab != null) {
@@ -280,6 +280,12 @@ async function targetTab(params) {
   if (tabOwners[tab.id] && tabOwners[tab.id] !== owner) {
     fail("tab_in_use", `tab ${tab.id} belongs to another agent session; open your own tab`);
   }
+  return tab;
+}
+
+async function targetTab(params) {
+  const owner = params.session;
+  const tab = await resolveTab(params);
   // share_active is --allow-active. allow_active is what extensions <= 0.4.1
   // read, and the CLI now always sends it, so it no longer counts here.
   const shared = !!params.share_active;
@@ -315,17 +321,21 @@ function forgetTab(tabId) {
 }
 
 async function guardInput(tabId) {
-  checkAllowed({ id: tabId, url: "" });
+  checkNotStopped(tabId);
   if (!allowActive.get(tabId)) await assertBackground(tabId);
 }
 
-function checkAllowed(tab) {
-  if (stopped.has(tab.id)) {
+function checkNotStopped(tabId) {
+  if (stopped.has(tabId)) {
     fail(
       "stopped_by_user",
-      `The user pressed Stop on tab ${tab.id}. Ask them before using it again; they can re-allow it from the Molt toolbar button.`
+      `The user pressed Stop on tab ${tabId}. Ask them before using it again; they can re-allow it from the Molt toolbar button.`
     );
   }
+}
+
+function checkAllowed(tab) {
+  checkNotStopped(tab.id);
   const url = tab.url || tab.pendingUrl || "";
   if (/^(chrome|edge|brave|about|devtools|chrome-extension|view-source):/.test(url) || url.startsWith("https://chromewebstore.google.com") || url.startsWith("https://chrome.google.com/webstore")) {
     fail("restricted_page", `Chrome does not let any extension control ${url}. Ask the user to do this page by hand.`);
@@ -1061,6 +1071,16 @@ const handlers = {
     const was = await detach(tab.id);
     forgetTab(tab.id);
     return { tab: tab.id, summary: was ? `released tab ${tab.id}` : `tab ${tab.id} was not under control` };
+  },
+
+  async close(p) {
+    const tab = await resolveTab(p);
+    checkNotStopped(tab.id);
+    if (!p.share_active) await assertBackground(tab.id);
+    await detach(tab.id);
+    await chrome.tabs.remove(tab.id);
+    forgetTab(tab.id);
+    return { tab: tab.id, summary: `closed tab ${tab.id}` };
   },
 
   async snapshot(p) {

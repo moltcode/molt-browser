@@ -512,9 +512,20 @@ try {
   expect((await cliAs("session-b", "snapshot", "--tab", tabA)) === null, "the first tab stays owned after a second open");
   const spoof = await raw({ method: "snapshot", params: { tab: Number(tabA), session: "session-a" }, grant: mint("session-b") });
   expect(spoof.error?.code === "tab_in_use", "a spoofed params.session cannot claim another session's tab");
-  await cliAs("session-a", "release", "--tab", tabA);
-  await cliAs("session-a", "release", "--tab", tabA2);
-  await cliAs("session-b", "release");
+
+  // close: refuses another session's tab, closes own tab (by --tab and by default),
+  // and cleans up ownership so the closed tab disappears and default state resets.
+  const closeOther = await raw({ method: "close", params: { tab: Number(tabA) }, grant: mint("session-b") });
+  expect(closeOther.error?.code === "tab_in_use", "another agent cannot close session A's tab");
+  expect((await cliAs("session-a", "close", "--tab", tabA))?.includes(`closed tab ${tabA}`), "session A can close an explicit tab it owns");
+  const tabsAfterA = JSON.parse((await cli("tabs", "--json")) || "{}").tabs || [];
+  expect(!tabsAfterA.some((t) => String(t.id) === tabA), "closed tab is removed from Chrome");
+  expect((await cliAs("session-a", "snapshot"))?.includes(`tab ${tabA2}`), "closing an earlier tab preserves session A's default tab");
+  expect((await cliAs("session-a", "close"))?.includes(`closed tab ${tabA2}`), "close without --tab closes session A's default tab");
+  expect((await cliAs("session-a", "close")) === null, "close after closing the default tab fails with no_agent_tab");
+  expect((await cliAs("session-b", "close"))?.includes(`closed tab ${tabB}`), "session B can close its own default tab");
+  const tabsAfterAll = JSON.parse((await cli("tabs", "--json")) || "{}").tabs || [];
+  expect(!tabsAfterAll.some((t) => String(t.id) === tabA2 || String(t.id) === tabB), "all closed agent tabs are gone");
 
   // Sign-out in Molt: a signed revoke drops the pairing, and old grants die.
   const oldGrant = mint("e2e-main");

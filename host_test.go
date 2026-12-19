@@ -230,4 +230,21 @@ func TestBuildRequest(t *testing.T) {
 	if p["url"] != "https://example.com" {
 		t.Fatalf("url not normalized: %v", p["url"])
 	}
+
+	a, _ = parseArgs([]string{"close"})
+	method, p, err = buildRequest(a.pos[0], a.pos[1:], a)
+	if err != nil || method != "close" || p["tab"] != nil {
+		t.Fatalf("bad close: %s %v %v", method, p, err)
+	}
+
+	a, _ = parseArgs([]string{"close", "--tab", "42", "--allow-active"})
+	method, p, err = buildRequest(a.pos[0], a.pos[1:], a)
+	if err != nil || method != "close" || p["tab"] != 42 || p["share_active"] != true {
+		t.Fatalf("bad close --tab: %s %v %v", method, p, err)
+	}
+
+	a, _ = parseArgs([]string{"close", "--tab", "nope"})
+	if _, _, err := buildRequest(a.pos[0], a.pos[1:], a); err == nil {
+		t.Fatal("close with non-numeric --tab must fail")
+	}
 }

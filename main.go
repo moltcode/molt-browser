@@ -40,6 +40,7 @@ Tabs and pages
   back | forward | reload
   focus                           bring the tab to the front
   release                         stop controlling the tab (debugger detaches)
+  close                           close the tab
 
   Without --tab, commands target this agent session's last opened tab.
   The foreground tab is never used implicitly.
@@ -206,7 +207,7 @@ func buildRequest(cmd string, rest []string, a args) (string, map[string]any, er
 	}
 
 	switch cmd {
-	case "tabs", "back", "forward", "reload", "release", "focus", "reload_extension":
+	case "tabs", "back", "forward", "reload", "release", "focus", "close", "reload_extension":
 		return cmd, p, nil
 	case "open", "navigate":
 		if err := need(1, "<url>"); err != nil {

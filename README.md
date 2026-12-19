@@ -93,7 +93,7 @@ app's data directory.
 
 ```
 molt-browser status | setup | tabs | reload-extension
-molt-browser open <url> [--focus] | navigate <url> | back | forward | reload | focus | release
+molt-browser open <url> [--focus] | navigate <url> | back | forward | reload | focus | release | close
 molt-browser snapshot [--limit N] [--offset N] [--all]
 molt-browser text [--max N] | screenshot [--out FILE]
 molt-browser click <ref> | --selector CSS | --xy X,Y --capture ID
