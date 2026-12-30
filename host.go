@@ -24,7 +24,6 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -52,10 +51,32 @@ const connectRequestTTL = 2 * time.Minute
 var preAuthMethods = map[string]bool{"reload_extension": true}
 
 type helloPaired struct {
+	PairID           string `json:"pair_id"`
+	Kid              string `json:"kid"`
+	PublicKey        string `json:"public_key,omitempty"`
+	BrowserInstallID string `json:"browser_install_id,omitempty"`
+	StatusToken      string `json:"status_token,omitempty"`
+	UserID           string `json:"user_id"`
+	Email            string `json:"email"`
+}
+
+type publicHelloPaired struct {
 	PairID string `json:"pair_id"`
 	Kid    string `json:"kid"`
 	UserID string `json:"user_id"`
 	Email  string `json:"email"`
+}
+
+type publicHelloPayload struct {
+	Version  string             `json:"version"`
+	Browser  string             `json:"browser"`
+	Protocol int                `json:"protocol"`
+	Paired   *publicHelloPaired `json:"paired"`
+}
+
+type pendingConnectProof struct {
+	RequestID        string `json:"request_id"`
+	BrowserInstallID string `json:"browser_install_id"`
 }
 
 type helloPayload struct {
@@ -199,7 +220,7 @@ func (h *hostState) hasPendingConnect() bool {
 func (h *hostState) claimSocket(sock string) error {
 	h.mu.Lock()
 	if h.ownsSocket && h.ln != nil && h.boundStat != nil {
-		if cur, err := os.Stat(sock); err == nil && os.SameFile(h.boundStat, cur) {
+		if cur, err := os.Lstat(sock); err == nil && os.SameFile(h.boundStat, cur) {
 			h.mu.Unlock()
 			return nil
 		}
@@ -218,8 +239,14 @@ func (h *hostState) claimSocket(sock string) error {
 	if err != nil {
 		return err
 	}
+	// Never let Go's UnixListener unlink `sock` by path on Close(): if a newer
+	// Chrome profile replaces `sock` with a new inode, closing our old listener
+	// must leave the newer profile's socket untouched.
+	if ul, ok := ln.(*net.UnixListener); ok {
+		ul.SetUnlinkOnClose(false)
+	}
 	_ = os.Chmod(sock, 0o600)
-	fi, _ := os.Stat(sock)
+	fi, _ := os.Lstat(sock)
 
 	h.mu.Lock()
 	h.ln = ln
@@ -255,7 +282,7 @@ func (h *hostState) releaseSocket() {
 	}
 	// Remove the socket file only if it is still the exact inode we created.
 	if owned && sock != "" && bound != nil {
-		if cur, err := os.Stat(sock); err == nil && os.SameFile(bound, cur) {
+		if cur, err := os.Lstat(sock); err == nil && os.SameFile(bound, cur) {
 			_ = os.Remove(sock)
 		}
 	}
@@ -287,7 +314,7 @@ func (h *hostState) checkSocketHealth(sock string) {
 	wantSocket := owned || (h.parsed.Paired != nil && h.parsed.Paired.PairID != "") || (h.connect != nil && time.Now().Before(h.connect.expiresAt))
 	h.mu.Unlock()
 
-	cur, err := os.Stat(sock)
+	cur, err := os.Lstat(sock)
 	if owned && bound != nil {
 		if err != nil || !os.SameFile(bound, cur) {
 			if err == nil && socketAlive(sock) {
@@ -441,8 +468,9 @@ func (h *hostState) readExtension(r io.Reader) {
 		if head.Type == "hello" {
 			var hello helloPayload
 			_ = json.Unmarshal(buf, &hello)
+			pub := sanitizeHello(hello)
 			h.mu.Lock()
-			h.hello = buf
+			h.hello = pub
 			h.parsed = hello
 			h.proto = hello.Protocol
 			h.mu.Unlock()
@@ -450,7 +478,7 @@ func (h *hostState) readExtension(r io.Reader) {
 				helloSignaled = true
 				close(h.helloCh)
 			}
-			log.Printf("hello %s", buf)
+			log.Printf("hello %s", pub)
 			go h.syncBackendStatus(true)
 			continue
 		}
@@ -463,6 +491,40 @@ func (h *hostState) readExtension(r io.Reader) {
 			ch <- buf
 		}
 	}
+}
+
+func sanitizeHello(hello helloPayload) json.RawMessage {
+	out := publicHelloPayload{
+		Version:  hello.Version,
+		Browser:  hello.Browser,
+		Protocol: hello.Protocol,
+	}
+	if hello.Paired != nil {
+		out.Paired = &publicHelloPaired{
+			PairID: hello.Paired.PairID,
+			Kid:    hello.Paired.Kid,
+			UserID: hello.Paired.UserID,
+			Email:  hello.Paired.Email,
+		}
+	}
+	b, err := json.Marshal(out)
+	if err != nil {
+		return json.RawMessage(`{}`)
+	}
+	return b
+}
+
+func (h *hostState) activeConnectProof() *pendingConnectProof {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.connect == nil || time.Now().After(h.connect.expiresAt) {
+		return nil
+	}
+	var parsed pendingConnectProof
+	if json.Unmarshal(h.connect.raw, &parsed) != nil || parsed.RequestID == "" || parsed.BrowserInstallID == "" {
+		return nil
+	}
+	return &parsed
 }
 
 func (h *hostState) queryBackendStatus(includePeers bool) backendStatus {
@@ -488,51 +550,77 @@ func (h *hostState) queryBackendStatus(includePeers bool) backendStatus {
 			Fix:     "Retry in a moment.",
 		}
 	}
-	if status, ok := queryLocalBackendStatus(hello.Paired, includePeers); ok {
-		return status
-	}
-	// Standalone mode (no local_backend.json on disk, e.g. isolated fake e2e).
-	if hello.Paired != nil && hello.Paired.PairID != "" {
+	reqProof := h.activeConnectProof()
+	if (hello.Paired == nil || hello.Paired.PairID == "") && reqProof == nil {
 		return backendStatus{
-			Usable:  true,
-			Code:    "connected",
-			Message: "Connected. Agents can use this browser.",
+			Usable:  false,
+			Code:    "unpaired",
+			Message: "Chrome is not connected to Molt.",
+			Fix:     "In Chrome, open the Molt extension, sign in if needed, click Connect, then click Allow in the Molt app.",
 		}
+	}
+	if status, ok := queryLocalBackendStatus(hello.Paired, reqProof, includePeers); ok {
+		return status
 	}
 	return backendStatus{
 		Usable:  false,
-		Code:    "unpaired",
-		Message: "Chrome is not connected to Molt.",
-		Fix:     "In Chrome, open the Molt extension, sign in if needed, click Connect, then click Allow in the Molt app.",
+		Code:    "molt_not_running",
+		Message: "The Molt app is not running on this computer.",
+		Fix:     "Open the Molt app on this computer; Chrome reconnects automatically.",
 	}
 }
 
-func queryLocalBackendStatus(paired *helloPaired, includePeers bool) (backendStatus, bool) {
+func queryLocalBackendStatus(paired *helloPaired, reqProof *pendingConnectProof, includePeers bool) (backendStatus, bool) {
 	base, configured := localBackendBaseURL()
 	if !configured {
 		return backendStatus{}, false
 	}
-	q := url.Values{}
+	payload := map[string]any{}
 	if paired != nil {
 		if paired.PairID != "" {
-			q.Set("pair_id", paired.PairID)
+			payload["pair_id"] = paired.PairID
 		}
 		if paired.Kid != "" {
-			q.Set("kid", paired.Kid)
+			payload["kid"] = paired.Kid
+		}
+		if paired.PublicKey != "" {
+			payload["public_key"] = paired.PublicKey
+		}
+		if paired.BrowserInstallID != "" {
+			payload["browser_install_id"] = paired.BrowserInstallID
+		}
+		if paired.StatusToken != "" {
+			payload["status_token"] = paired.StatusToken
 		}
 		if paired.UserID != "" {
-			q.Set("user_id", paired.UserID)
+			payload["user_id"] = paired.UserID
+		}
+	}
+	if reqProof != nil {
+		payload["request_id"] = reqProof.RequestID
+		payload["browser_install_id"] = reqProof.BrowserInstallID
+	}
+	if session := os.Getenv("MOLTCODE_SESSION_ID"); session != "" {
+		if lease := os.Getenv("MOLT_BROWSER_LEASE"); lease != "" {
+			payload["session_id"] = session
+			payload["lease"] = lease
 		}
 	}
 	if includePeers {
-		q.Set("include_peers", "1")
+		payload["include_peers"] = true
 	}
-	endpoint := base + "/api/browser/status"
-	if encoded := q.Encode(); encoded != "" {
-		endpoint += "?" + encoded
+	bodyBytes, _ := json.Marshal(payload)
+	req, err := http.NewRequest(http.MethodPost, base+"/api/browser/status", bytes.NewReader(bodyBytes))
+	if err != nil {
+		return backendStatus{}, false
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Molt-Browser-Client", "1")
+	if token := os.Getenv("MOLTCODE_AUTH_TOKEN"); token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	client := &http.Client{Timeout: 1500 * time.Millisecond}
-	resp, err := client.Get(endpoint)
+	resp, err := client.Do(req)
 	if err != nil {
 		return backendStatus{
 			Usable:  false,
@@ -543,31 +631,29 @@ func queryLocalBackendStatus(paired *helloPaired, includePeers bool) (backendSta
 	}
 	defer resp.Body.Close()
 
-	// Backwards-compatibility with an older installed Molt backend that has
-	// /api/health but predates /api/browser/status.
-	if resp.StatusCode == http.StatusNotFound {
-		hResp, hErr := client.Get(base + "/api/health")
-		if hErr != nil {
-			return backendStatus{
-				Usable:  false,
-				Code:    "molt_not_running",
-				Message: "The Molt app is not running on this computer.",
-				Fix:     "Open the Molt app on this computer; Chrome reconnects automatically.",
-			}, true
-		}
-		_ = hResp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		if paired != nil && paired.PairID != "" {
 			return backendStatus{
-				Usable:  true,
-				Code:    "connected",
-				Message: "Connected. Agents can use this browser.",
+				Usable:  false,
+				Code:    "pair_mismatch",
+				Message: "Chrome holds an older connection that Molt no longer has.",
+				Fix:     "In Chrome, open the Molt extension, click Connect, then click Allow in the Molt app.",
 			}, true
 		}
 		return backendStatus{
 			Usable:  false,
 			Code:    "unpaired",
 			Message: "Chrome is not connected to Molt.",
-			Fix:     "In Chrome, open the Molt extension, click Connect, then click Allow in the Molt app.",
+			Fix:     "In Chrome, open the Molt extension, sign in if needed, click Connect, then click Allow in the Molt app.",
+		}, true
+	}
+
+	if resp.StatusCode != http.StatusOK {
+		return backendStatus{
+			Usable:  false,
+			Code:    "molt_unreachable",
+			Message: "The Molt app did not confirm this Chrome connection.",
+			Fix:     "Check that the Molt app is open and up to date on this computer.",
 		}, true
 	}
 
@@ -579,6 +665,9 @@ func queryLocalBackendStatus(paired *helloPaired, includePeers bool) (backendSta
 			Message: "Could not read connection status from the Molt app.",
 			Fix:     "Check that the Molt app is open on this computer.",
 		}, true
+	}
+	if !status.Usable || status.Code != "connected" {
+		status.Usable = false
 	}
 	return status, true
 }

@@ -503,7 +503,7 @@ func postGrantRequest(grantURL string, body []byte) (*http.Response, error) {
 }
 
 func notConnectedSummary() (string, *backendStatus) {
-	if bs, ok := queryLocalBackendStatus(nil, true); ok {
+	if bs, ok := queryLocalBackendStatus(nil, nil, true); ok {
 		if bs.Code == "not_connected_here" || bs.Code == "waiting_for_allow" {
 			text := strings.TrimSpace(bs.Message + " " + bs.Fix)
 			return fmt.Sprintf("%s: %s", bs.Code, text), &bs
@@ -581,10 +581,20 @@ func runStatus(a args) {
 	var bs backendStatus
 	if bsResp, bsErr := request("backend_status", nil, "", 2*time.Second); bsErr == nil && bsResp.OK {
 		_ = json.Unmarshal(bsResp.Result, &bs)
-	} else if direct, ok := queryLocalBackendStatus(hello.Paired, true); ok {
+		if !bs.Usable && (os.Getenv("MOLT_BROWSER_LEASE") != "" || os.Getenv("MOLTCODE_AUTH_TOKEN") != "") {
+			if direct, ok := queryLocalBackendStatus(hello.Paired, nil, true); ok && len(direct.ConnectedMachines) > 0 {
+				bs = direct
+			}
+		}
+	} else if direct, ok := queryLocalBackendStatus(hello.Paired, nil, true); ok {
 		bs = direct
 	} else {
-		bs = backendStatus{Usable: hello.Paired != nil && update != updateRequired, Code: "connected"}
+		bs = backendStatus{
+			Usable:  false,
+			Code:    "molt_not_running",
+			Message: "The Molt app did not confirm this Chrome connection.",
+			Fix:     "Open the Molt app on this computer; Chrome reconnects automatically.",
+		}
 	}
 	if update == updateRequired {
 		bs.Usable = false

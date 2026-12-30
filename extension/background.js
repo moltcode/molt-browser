@@ -153,9 +153,9 @@ function connect() {
   sendHello();
 }
 
-// No secrets: the host and `molt-browser status` show which account this
-// browser is connected with, so Molt can tell connected, unconnected and
-// mismatched apart.
+// Sends pairing metadata and status-proof material over Chrome's private
+// native-messaging pipe to `host.go`; `host.go` strips private proof fields
+// before answering `hello` on `bridge.sock`.
 function sendHello() {
   ready.then(() => {
     port?.postMessage({
@@ -163,7 +163,15 @@ function sendHello() {
       version: VERSION,
       protocol: PROTOCOL,
       browser: browserName(),
-      paired: pairing && { pair_id: pairing.pair_id, kid: pairing.kid, user_id: pairing.user_id, email: pairing.email },
+      paired: pairing && {
+        pair_id: pairing.pair_id,
+        kid: pairing.kid,
+        public_key: pairing.public_key || null,
+        browser_install_id: pairing.browser_install_id || null,
+        status_token: pairing.status_token || null,
+        user_id: pairing.user_id,
+        email: pairing.email,
+      },
     });
   });
 }
@@ -1515,7 +1523,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const usable = !!(
         bridge.connected &&
         pairing &&
-        (!backendStatus || backendStatus.usable === true) &&
+        backendStatus?.usable === true &&
+        backendStatus?.code === "connected" &&
         update?.state !== "required"
       );
       sendResponse({

@@ -316,3 +316,135 @@ func TestMultiProfileSocketProtectionAndSelfHealing(t *testing.T) {
 		t.Fatal("expected Profile A to re-bind missing bridge.sock automatically")
 	}
 }
+
+func TestClosingOlderProfileListenerDoesNotUnlinkNewerProfilesSocket(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "mb-own-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	sock := filepath.Join(dir, "bridge.sock")
+
+	hostA := newHostState(io.Discard)
+	hostA.sockPath = sock
+	hostA.hello = sanitizeHello(helloPayload{
+		Version:  "0.4.6",
+		Protocol: 3,
+		Paired:   &helloPaired{PairID: "pair-A", Kid: "kA", UserID: "u1"},
+	})
+	hostA.parsed = helloPayload{Version: "0.4.6", Protocol: 3, Paired: &helloPaired{PairID: "pair-A", Kid: "kA", UserID: "u1"}}
+	hostA.proto = 3
+	if err := hostA.claimSocket(sock); err != nil {
+		t.Fatalf("claimSocket A: %v", err)
+	}
+
+	// Profile B explicitly takes over bridge.sock (new inode at `sock`).
+	hostB := newHostState(io.Discard)
+	hostB.sockPath = sock
+	hostB.hello = sanitizeHello(helloPayload{
+		Version:  "0.4.6",
+		Protocol: 3,
+		Paired:   &helloPaired{PairID: "pair-B", Kid: "kB", UserID: "u1"},
+	})
+	hostB.parsed = helloPayload{Version: "0.4.6", Protocol: 3, Paired: &helloPaired{PairID: "pair-B", Kid: "kB", UserID: "u1"}}
+	hostB.proto = 3
+	if err := hostB.claimSocket(sock); err != nil {
+		t.Fatalf("claimSocket B: %v", err)
+	}
+	defer hostB.releaseSocket()
+
+	// Profile A detects takeover and later exits (closing its old UnixListener).
+	// Neither checkSocketHealth nor releaseSocket may unlink Profile B's socket!
+	hostA.checkSocketHealth(sock)
+	hostA.releaseSocket()
+
+	if _, err := os.Lstat(sock); err != nil {
+		t.Fatalf("Profile B socket was unlinked when Profile A closed: %v", err)
+	}
+	if !existingSocketPaired(sock) {
+		t.Fatal("expected Profile B socket to remain live and answer hello")
+	}
+}
+
+func TestAuthenticatedStatusProofAndFailClosedWithoutBackendVerdict(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("MOLT_DATA_DIR", dir)
+	t.Setenv("MOLT_BROWSER_BACKEND_URL", "")
+
+	host := newHostState(io.Discard)
+	rawHello := helloPayload{
+		Version:  "0.4.6",
+		Protocol: 3,
+		Browser:  "Chrome",
+		Paired: &helloPaired{
+			PairID:           "pair-1",
+			Kid:              "kid-1",
+			PublicKey:        "pub-secret",
+			BrowserInstallID: "install-secret",
+			StatusToken:      "tok-secret",
+			UserID:           "user-1",
+			Email:            "a@x.io",
+		},
+	}
+	host.hello = sanitizeHello(rawHello)
+	host.parsed = rawHello
+	host.proto = 3
+
+	// Sanitized hello exposed over bridge.sock must NEVER include secret proof fields.
+	if strings.Contains(string(host.hello), "tok-secret") ||
+		strings.Contains(string(host.hello), "install-secret") ||
+		strings.Contains(string(host.hello), "pub-secret") {
+		t.Fatalf("public hello leaked pairing proof material: %s", string(host.hello))
+	}
+
+	// 1. No local_backend.json -> fail closed (molt_not_running), NEVER usable: true.
+	if st := host.queryBackendStatus(false); st.Usable || st.Code != "molt_not_running" {
+		t.Fatalf("expected fail-closed molt_not_running without backend, got %+v", st)
+	}
+
+	// 2. Backend 404 (or missing positive verdict) -> fail closed, NEVER usable: true.
+	mode := "404"
+	var sawHeader string
+	var sawToken string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/api/browser/status" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		sawHeader = r.Header.Get("X-Molt-Browser-Client")
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		sawToken, _ = body["status_token"].(string)
+		switch mode {
+		case "404":
+			w.WriteHeader(http.StatusNotFound)
+		case "401":
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"usable":false}`))
+		case "ok":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"usable":true,"code":"connected","message":"Connected"}`))
+		}
+	}))
+	defer srv.Close()
+
+	_, portStr, _ := net.SplitHostPort(strings.TrimPrefix(srv.URL, "http://"))
+	_ = os.WriteFile(filepath.Join(dir, "local_backend.json"), []byte(`{"port":`+portStr+`}`), 0o600)
+
+	if st := host.queryBackendStatus(false); st.Usable || st.Code != "molt_unreachable" {
+		t.Fatalf("expected fail-closed molt_unreachable on 404, got %+v", st)
+	}
+	if sawHeader != "1" || sawToken != "tok-secret" {
+		t.Fatalf("expected POST with X-Molt-Browser-Client=1 and status_token, got header=%q token=%q", sawHeader, sawToken)
+	}
+
+	mode = "401"
+	if st := host.queryBackendStatus(false); st.Usable || st.Code != "pair_mismatch" {
+		t.Fatalf("expected pair_mismatch on 401 proof rejection, got %+v", st)
+	}
+
+	mode = "ok"
+	if st := host.queryBackendStatus(false); !st.Usable || st.Code != "connected" {
+		t.Fatalf("expected usable=true only on explicit 200 connected verdict, got %+v", st)
+	}
+}

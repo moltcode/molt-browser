@@ -107,7 +107,12 @@ async function platformVerify(req, body, res) {
   const bearer = authBearer(req);
   if (bearer) {
     const r = await auth.verifyPair(bearer, JSON.parse(body).token);
-    if (r.ok) return res.end(JSON.stringify(r.ok));
+    if (r.ok) {
+      pair.pair_id = r.ok.connection.request_id;
+      pair.user_id = r.ok.connection.user_id;
+      pair.browser_install_id = r.ok.connection.browser_install_id;
+      return res.end(JSON.stringify(r.ok));
+    }
     return r.error === "bad_extension_token" ? deny(401, "signed_out") : deny(r.error === "bad_connect_token" ? 401 : 403, r.error);
   }
   if (req.headers.authorization !== `Bearer ${extToken}`) return deny(401, "signed_out");
@@ -116,6 +121,9 @@ async function platformVerify(req, body, res) {
   const owner = connectTokens[JSON.parse(body).token];
   if (!owner) return deny(401, "bad_connect_token");
   if (owner !== "user-1") return deny(403, "account_mismatch");
+  pair.pair_id = lastRequest.request_id;
+  pair.user_id = "user-1";
+  pair.browser_install_id = lastRequest.browser_install_id;
   res.end(JSON.stringify({
     valid: true,
     user: { id: "user-1", email: "e2e@molt.test", name: "E2E" },
@@ -127,6 +135,55 @@ async function platformVerify(req, body, res) {
 }
 
 const server = createServer((req, res) => {
+  if (req.url === "/api/browser/status" && req.method === "POST") {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      res.setHeader("content-type", "application/json");
+      if (req.headers.origin || req.headers.referer || req.headers["sec-fetch-site"] || req.headers["x-molt-browser-client"] !== "1") {
+        res.statusCode = 403;
+        return res.end(JSON.stringify({ usable: false }));
+      }
+      const p = JSON.parse(body || "{}");
+      const validLease = p.session_id && p.lease === leaseFor(p.session_id);
+      const validPair =
+        pair.browser_install_id &&
+        p.pair_id === pair.pair_id &&
+        p.kid === pair.kid &&
+        p.public_key === rawPublic &&
+        p.browser_install_id === pair.browser_install_id;
+      const validReq =
+        lastRequest &&
+        !pair.browser_install_id &&
+        p.request_id === lastRequest.request_id &&
+        p.browser_install_id === lastRequest.browser_install_id;
+      if (!validLease && !validPair && !validReq) {
+        res.statusCode = 401;
+        return res.end(JSON.stringify({ usable: false }));
+      }
+      if (validReq && !validPair) {
+        return res.end(JSON.stringify({
+          usable: false,
+          code: "waiting_for_allow",
+          message: "Chrome asked to connect, but Allow has not been clicked in the Molt app yet.",
+          fix: "Click Allow in the Molt app on e2e.",
+          machine_name: "e2e",
+          pending_request: true,
+        }));
+      }
+      if (!pair.browser_install_id) {
+        return res.end(JSON.stringify({ usable: false, code: "unpaired", message: "Not connected", machine_name: "e2e" }));
+      }
+      return res.end(JSON.stringify({
+        usable: true,
+        code: "connected",
+        message: "Connected to e2e. Agents can use this browser.",
+        machine_name: "e2e",
+        pending_request: false,
+      }));
+    });
+    return;
+  }
   if (req.url === "/grant" && req.method === "POST") {
     let body = "";
     req.on("data", (c) => (body += c));
@@ -173,6 +230,8 @@ const server = createServer((req, res) => {
 });
 await new Promise((r) => server.listen(0, "127.0.0.1", r));
 const base = `http://127.0.0.1:${server.address().port}`;
+mkdirSync(state, { recursive: true });
+writeFileSync(join(state, "local_backend.json"), JSON.stringify({ port: server.address().port }));
 const authServer = createServer((req, res) => {
   // Keep the sign-in pending until the popup's app code has been checked.
   if (req.url.startsWith("/v1/sign-in/dev?")) {

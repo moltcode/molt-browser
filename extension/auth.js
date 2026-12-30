@@ -140,6 +140,7 @@ export function checkConnection(verified, { request, account, installId, params 
     pair_id: c.request_id,
     kid: c.kid,
     public_key: c.public_key,
+    ...(str(params?.status_token, 512) ? { status_token: params.status_token } : {}),
     user_id: c.user_id,
     email: str(user.email) ? user.email : null,
     machine_id: c.machine_id,

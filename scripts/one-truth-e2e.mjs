@@ -10,7 +10,7 @@
 import { spawn, execFile } from "node:child_process";
 import { generateKeyPairSync, randomUUID, sign as edSign } from "node:crypto";
 import { mkdtempSync, mkdirSync, writeFileSync, unlinkSync, existsSync, rmSync } from "node:fs";
-import { createServer } from "node:http";
+import { createServer, request as httpRequest } from "node:http";
 import { tmpdir, platform, arch } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -74,75 +74,90 @@ const mint = (session_id) => {
   });
 };
 
-function computeStatus(urlObj) {
-  const pairId = urlObj.searchParams.get("pair_id") || "";
-  const kid = urlObj.searchParams.get("kid") || "";
-  const includePeers = urlObj.searchParams.get("include_peers") === "1";
+function computeAuthenticatedStatus(req, payload) {
+  const browserHdr =
+    req.headers.origin ||
+    req.headers.referer ||
+    req.headers["sec-fetch-site"] ||
+    req.headers["sec-fetch-mode"] ||
+    req.headers["x-molt-browser-client"] !== "1";
+  if (browserHdr) {
+    return { status: 403, body: { usable: false } };
+  }
+
+  const validLease = payload.session_id && payload.lease === leaseFor(payload.session_id);
+  const validPair =
+    backendState.paired &&
+    payload.pair_id === backendState.paired.pair_id &&
+    payload.kid === backendState.paired.kid &&
+    (payload.status_token
+      ? payload.status_token === backendState.paired.status_token
+      : payload.public_key === rawPublic && payload.browser_install_id === backendState.paired.browser_install_id);
+  const validPending =
+    backendState.pendingRequest &&
+    payload.request_id === backendState.pendingRequest.request_id &&
+    payload.browser_install_id === backendState.pendingRequest.browser_install_id;
+
+  if (!validLease && !validPair && !validPending) {
+    return { status: 401, body: { usable: false } };
+  }
+
   const m = backendState.machineName;
+  const includePeers = validLease && payload.include_peers === true;
 
   if (backendState.pendingRequest) {
     return {
-      usable: false,
-      code: "waiting_for_allow",
-      message: "Chrome asked to connect, but Allow has not been clicked in the Molt app yet.",
-      fix: `Click Allow in the Molt app on ${m}.`,
-      machine_name: m,
-      pending_request: true,
-      connected_machines: [],
+      status: 200,
+      body: {
+        usable: false,
+        code: "waiting_for_allow",
+        message: "Chrome asked to connect, but Allow has not been clicked in the Molt app yet.",
+        fix: `Click Allow in the Molt app on ${m}.`,
+        machine_name: m,
+        pending_request: true,
+        connected_machines: [],
+      },
     };
   }
   if (!backendState.paired) {
     if (includePeers && backendState.connectedPeers.length > 0) {
       const peer = backendState.connectedPeers[0];
       return {
-        usable: false,
-        code: "not_connected_here",
-        message: `Chrome is not connected on ${m}, but Chrome is connected on ${peer}.`,
-        fix: `Run this browser task on ${peer} (--machine "${peer}"), or open Chrome on ${m} and connect the Molt extension.`,
-        machine_name: m,
-        pending_request: false,
-        connected_machines: backendState.connectedPeers,
+        status: 200,
+        body: {
+          usable: false,
+          code: "not_connected_here",
+          message: `Chrome is not connected on ${m}, but Chrome is connected on ${peer}.`,
+          fix: `Run this browser task on ${peer} (--machine "${peer}"), or open Chrome on ${m} and connect the Molt extension.`,
+          machine_name: m,
+          pending_request: false,
+          connected_machines: backendState.connectedPeers,
+        },
       };
     }
-    if (pairId) {
-      return {
+    return {
+      status: 200,
+      body: {
         usable: false,
-        code: "pair_mismatch",
-        message: `Chrome holds an older connection that Molt on ${m} no longer has.`,
-        fix: `In Chrome on ${m}, open the Molt extension, click Connect, then click Allow in the Molt app.`,
+        code: "unpaired",
+        message: `Chrome is not connected to Molt on ${m}.`,
+        fix: `In Chrome on ${m}, open the Molt extension, sign in if needed, click Connect, then click Allow in the Molt app.`,
         machine_name: m,
         pending_request: false,
         connected_machines: [],
-      };
-    }
-    return {
-      usable: false,
-      code: "unpaired",
-      message: `Chrome is not connected to Molt on ${m}.`,
-      fix: `In Chrome on ${m}, open the Molt extension, sign in if needed, click Connect, then click Allow in the Molt app.`,
-      machine_name: m,
-      pending_request: false,
-      connected_machines: [],
-    };
-  }
-  if (pairId !== backendState.paired.pair_id || kid !== backendState.paired.kid) {
-    return {
-      usable: false,
-      code: "pair_mismatch",
-      message: `This Chrome profile's connection does not match Molt on ${m}.`,
-      fix: `In Chrome on ${m}, open the Molt extension, click Connect, then click Allow in the Molt app.`,
-      machine_name: m,
-      pending_request: false,
-      connected_machines: [],
+      },
     };
   }
   return {
-    usable: true,
-    code: "connected",
-    message: `Connected to ${m}. Agents can use this browser.`,
-    machine_name: m,
-    pending_request: false,
-    connected_machines: [],
+    status: 200,
+    body: {
+      usable: true,
+      code: "connected",
+      message: `Connected to ${m}. Agents can use this browser.`,
+      machine_name: m,
+      pending_request: false,
+      connected_machines: [],
+    },
   };
 }
 
@@ -153,8 +168,15 @@ function makeBackendServer() {
     if (u.pathname === "/api/health") {
       return res.end(JSON.stringify({ status: "ok" }));
     }
-    if (u.pathname === "/api/browser/status" && req.method === "GET") {
-      return res.end(JSON.stringify(computeStatus(u)));
+    if (u.pathname === "/api/browser/status" && req.method === "POST") {
+      let body = "";
+      req.on("data", (c) => (body += c));
+      req.on("end", () => {
+        const { status, body: out } = computeAuthenticatedStatus(req, JSON.parse(body || "{}"));
+        res.statusCode = status;
+        res.end(JSON.stringify(out));
+      });
+      return;
     }
     if (u.pathname === "/api/browser/grant" && req.method === "POST") {
       let body = "";
@@ -165,7 +187,10 @@ function makeBackendServer() {
           res.statusCode = 403;
           return res.end(JSON.stringify({ error: { code: "bad_lease", message: "bad lease" } }));
         }
-        const st = computeStatus(new URL(`http://127.0.0.1/api/browser/status?include_peers=1&pair_id=${backendState.paired?.pair_id || ""}&kid=${backendState.paired?.kid || ""}`));
+        const { body: st } = computeAuthenticatedStatus(
+          { headers: { "x-molt-browser-client": "1" } },
+          { session_id, lease, include_peers: true }
+        );
         if (!st.usable) {
           res.statusCode = 403;
           return res.end(JSON.stringify({ error: { code: st.code, message: `${st.message} ${st.fix}`.trim() } }));
@@ -350,18 +375,52 @@ try {
   })).toString("base64url");
   const pairedReq = backendState.pendingRequest;
   backendState.pendingRequest = null;
+  const statusToken = `st-${randomUUID()}`;
   backendState.paired = {
     pair_id: pairedReq.request_id,
     kid: "kid-1",
     user_id: "user-1",
     browser_install_id: pairedReq.browser_install_id,
+    status_token: statusToken,
   };
-  const acceptRes = await runCli(["connect", JSON.stringify({ request_id: pairedReq.request_id, kid: "kid-1", public_key: rawPublic, token: connectToken })]);
+  const acceptRes = await runCli(["connect", JSON.stringify({ request_id: pairedReq.request_id, kid: "kid-1", public_key: rawPublic, token: connectToken, status_token: statusToken })]);
   expect(acceptRes.ok, "1e. Allow completed pairing");
   expect(await waitFor(() => popupA.eval(`document.getElementById("step-connect").className === "done" && document.getElementById("connect-detail").textContent.includes("Connected to Mac Main Pro")`)), "1f. Popup shows Connected once usable");
 
   const openRes = await runCli(["open", base]);
   expect(openRes.ok && openRes.out.includes("Truth Test"), "1g. Agent opens tab successfully");
+
+  // 1h. Web page inside Chrome attempting to probe /api/browser/status NEVER gets an answer
+  // (cross-origin page fails CORS preflight -> BLOCKED; even same-origin carries Sec-Fetch-Site/Origin -> 403 {usable:false}).
+  const otherPageServer = createServer((_req, res) => {
+    res.setHeader("content-type", "text/html");
+    res.end("<!doctype html><title>External Site</title><p>external</p>");
+  });
+  await new Promise((r) => otherPageServer.listen(0, "127.0.0.1", r));
+  const otherBase = `http://127.0.0.1:${otherPageServer.address().port}`;
+  await runCli(["navigate", otherBase]);
+  const webProbeEval = await runCli([
+    "eval",
+    `fetch(${JSON.stringify(base + "/api/browser/status")}, { method: "POST", headers: { "Content-Type": "application/json", "X-Molt-Browser-Client": "1" }, body: "{}" }).then(async r => "HTTP_" + r.status + ":" + await r.text()).catch(() => "BLOCKED")`,
+  ]);
+  otherPageServer.close();
+  expect(webProbeEval.ok && webProbeEval.out.includes("BLOCKED"), "1h. Cross-origin web page fetch to /api/browser/status is blocked");
+
+  // 1i. Unauthenticated local non-browser process probing /api/browser/status gets nothing useful.
+  const unauthRes = await new Promise((resolveReq, rejectReq) => {
+    const req = httpRequest(
+      `${base}/api/browser/status`,
+      { method: "POST", headers: { "Content-Type": "application/json", "X-Molt-Browser-Client": "1" } },
+      (res) => {
+        let data = "";
+        res.on("data", (c) => (data += c));
+        res.on("end", () => resolveReq({ status: res.statusCode, json: JSON.parse(data) }));
+      }
+    );
+    req.on("error", rejectReq);
+    req.end(JSON.stringify({ include_peers: true }));
+  });
+  expect(unauthRes.status === 401 && Object.keys(unauthRes.json).join(",") === "usable" && unauthRes.json.usable === false, "1i. Unauthenticated local caller gets only 401 {usable:false}");
 
   // 2a. Molt backend stops: popup drops Connected immediately; Molt restarts on a NEW port: auto-recovers!
   const oldGrantUrl = `${base}/api/browser/grant`;

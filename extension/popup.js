@@ -85,10 +85,10 @@ async function render() {
   show("account-error", !!accountError);
   $("account-error").textContent = accountError || "";
 
-  // 3. Connect — shows connected ONLY when an agent can actually use Chrome now.
+  // 3. Connect — shows connected ONLY when Molt explicitly answered usable: true.
   const paired = s.pairing;
   const bs = s.backendStatus || null;
-  const usable = s.usable !== undefined ? !!s.usable : !!(bridged && paired);
+  const usable = s.usable === true;
   const c = s.connecting;
   const localWaiting = c?.state === "waiting" || c?.state === "verifying";
   const waiting = localWaiting || (!usable && bs?.code === "waiting_for_allow");
@@ -101,6 +101,8 @@ async function render() {
     detail("connect-detail", "Connected to ", machineLabel, ". Agents can use this browser.");
   } else if (paired && !bridged) {
     detail("connect-detail", "Waiting for the Molt app bridge to reconnect. Agents cannot use this browser yet.");
+  } else if (paired && bridged && !bs && !waiting) {
+    detail("connect-detail", "Checking connection with the Molt app. Agents cannot use this browser yet.");
   } else if (bs && !bs.usable && !waiting && (paired || ["other_profile_active", "molt_not_running", "molt_signed_out"].includes(bs.code))) {
     detail("connect-detail", [bs.message, bs.fix].filter(Boolean).join(" "));
   } else {

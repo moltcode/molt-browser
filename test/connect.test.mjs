@@ -233,8 +233,21 @@ test("the ask gives way to waiting, to a newer failure, and to a pairing", async
   assert.ok(failed.visible("connect-error"));
   assert.equal(failed.el("connect-error").textContent, "Declined in the Molt app.");
 
-  const paired = await renderPopup(popupState({ reconnect: true, pairing: { email: "me@example.com", machine_name: "mac", paired_at: 1 } }));
+  const unconfirmed = await renderPopup(popupState({ reconnect: true, pairing: { email: "me@example.com", machine_name: "mac", paired_at: 1 } }));
+  assert.ok(!unconfirmed.visible("connect-again"));
+  assert.notEqual(unconfirmed.el("step-connect").className, "done");
+  assert.equal(unconfirmed.el("connect-detail").textContent, "Checking connection with the Molt app. Agents cannot use this browser yet.");
+
+  const paired = await renderPopup(
+    popupState({
+      reconnect: true,
+      usable: true,
+      backendStatus: { usable: true, code: "connected" },
+      pairing: { email: "me@example.com", machine_name: "mac", paired_at: 1 },
+    })
+  );
   assert.ok(!paired.visible("connect-again"));
+  assert.equal(paired.el("step-connect").className, "done");
   assert.equal(paired.el("connect-detail").textContent, "Connected to mac. Agents can use this browser.");
 });
 
@@ -246,8 +259,26 @@ test("without the ask the popup is as before", async () => {
   assert.ok(!p.visible("connect-error"));
 });
 
-test("one truth: stored pairing never shows Connected when bridge is down or Molt rejects the pairing", async (t) => {
+test("one truth: stored pairing never shows Connected without an explicit positive Molt verdict", async (t) => {
   const fake = await boot(t, {});
+  // Before Molt answers with an explicit positive verdict, usable MUST be false.
+  const initial = await state(fake);
+  assert.equal(initial.usable, false);
+  const pInitial = await renderPopup(initial);
+  assert.notEqual(pInitial.el("step-connect").className, "done");
+  assert.ok(pInitial.el("connect-detail").textContent.includes("Checking connection with the Molt app"));
+
+  // Explicit positive verdict from Molt marks the extension Connected.
+  fake.port.deliver({
+    type: "backend_status",
+    status: {
+      usable: true,
+      code: "connected",
+      message: "Connected to Mac Main Pro. Agents can use this browser.",
+      machine_name: "Mac Main Pro",
+      pending_request: false,
+    },
+  });
   assert.equal((await state(fake)).usable, true);
 
   // Molt backend reports stale pairing (e.g. Molt unpaired/reset while Chrome was closed).
