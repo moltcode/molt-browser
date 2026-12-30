@@ -85,22 +85,41 @@ async function render() {
   show("account-error", !!accountError);
   $("account-error").textContent = accountError || "";
 
-  // 3. Connect
+  // 3. Connect — shows connected ONLY when an agent can actually use Chrome now.
   const paired = s.pairing;
+  const bs = s.backendStatus || null;
+  const usable = s.usable !== undefined ? !!s.usable : !!(bridged && paired);
   const c = s.connecting;
-  const waiting = c?.state === "waiting" || c?.state === "verifying";
-  $("step-connect").className = paired ? "done" : signedIn && bridged ? "current" : "locked";
-  if (paired) detail("connect-detail", "Connected to ", paired.machine_name || "this computer", ". Agents can use this browser.");
-  else detail("connect-detail", "Until then no agent can use this browser.");
+  const localWaiting = c?.state === "waiting" || c?.state === "verifying";
+  const waiting = localWaiting || (!usable && bs?.code === "waiting_for_allow");
+  const needsReconnect =
+    !usable && !!bs && ["pair_mismatch", "unpaired", "other_profile_active", "wrong_user"].includes(bs.code);
+  const machineLabel = bs?.machine_name || paired?.machine_name || "this computer";
+
+  $("step-connect").className = usable ? "done" : signedIn && bridged ? "current" : "locked";
+  if (usable) {
+    detail("connect-detail", "Connected to ", machineLabel, ". Agents can use this browser.");
+  } else if (paired && !bridged) {
+    detail("connect-detail", "Waiting for the Molt app bridge to reconnect. Agents cannot use this browser yet.");
+  } else if (bs && !bs.usable && !waiting && (paired || ["other_profile_active", "molt_not_running", "molt_signed_out"].includes(bs.code))) {
+    detail("connect-detail", [bs.message, bs.fix].filter(Boolean).join(" "));
+  } else {
+    detail("connect-detail", "Until then no agent can use this browser.");
+  }
+
   show("connect-waiting", waiting);
   $("connect-waiting").textContent =
-    c?.state === "verifying" ? "Verifying with Molt…" : "Click Allow in the Molt app on this computer.";
-  show("connect", !paired && !waiting);
+    c?.state === "verifying"
+      ? "Verifying with Molt…"
+      : bs?.fix && bs?.code === "waiting_for_allow"
+        ? bs.fix
+        : `Click Allow in the Molt app on ${machineLabel}.`;
+  show("connect", (!paired || needsReconnect) && !waiting);
   $("connect").disabled = !signedIn || !bridged;
-  show("cancel", waiting);
-  show("disconnect", !!paired && !waiting);
+  show("cancel", localWaiting);
+  show("disconnect", !!paired && !localWaiting);
   const connectError = actionError.connect || (c?.state === "failed" ? c.error : null);
-  show("connect-error", !!connectError && !paired);
+  show("connect-error", !!connectError && !usable);
   $("connect-error").textContent = connectError || "";
   // The platform found this browser's connection stale; a new pairing clears it.
   show("connect-again", !!s.reconnect && !paired && !waiting && !connectError);
@@ -108,7 +127,7 @@ async function render() {
 
   // This tab
   const t = s.tab || {};
-  show("tab-section", !!paired);
+  show("tab-section", usable);
   $("tab-dot").className = `dot ${t.controlled ? "busy" : t.stopped ? "bad" : ""}`;
   $("tab").textContent = t.controlled
     ? "An agent is using this tab"

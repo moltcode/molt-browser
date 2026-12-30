@@ -33,6 +33,45 @@ func stateDir() string {
 	return filepath.Join(os.TempDir(), "molt-browser")
 }
 
+// moltDataDir resolves the owning Molt instance's data directory so the native
+// host and CLI talk to the exact same Molt install (never crossing an isolated
+// test stack with the user's live ~/.moltcode).
+func moltDataDir() string {
+	if dir := os.Getenv("MOLT_DATA_DIR"); dir != "" {
+		return dir
+	}
+	if state := os.Getenv("MOLT_PLUGIN_STATE_DIR"); state != "" {
+		parent := filepath.Dir(filepath.Clean(state))
+		if filepath.Base(parent) == "plugin-state" {
+			return filepath.Dir(parent)
+		}
+		return filepath.Clean(state)
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		return filepath.Join(home, ".moltcode")
+	}
+	return stateDir()
+}
+
+// localBackendBaseURL reads the live Molt loopback HTTP base URL from
+// MOLT_BROWSER_BACKEND_URL or <moltDataDir>/local_backend.json.
+func localBackendBaseURL() (string, bool) {
+	if raw := strings.TrimSpace(os.Getenv("MOLT_BROWSER_BACKEND_URL")); raw != "" {
+		return strings.TrimRight(raw, "/"), true
+	}
+	data, err := os.ReadFile(filepath.Join(moltDataDir(), "local_backend.json"))
+	if err != nil {
+		return "", false
+	}
+	var record struct {
+		Port int `json:"port"`
+	}
+	if json.Unmarshal(data, &record) != nil || record.Port <= 0 {
+		return "", false
+	}
+	return fmt.Sprintf("http://127.0.0.1:%d", record.Port), true
+}
+
 func pluginDir() string {
 	if dir := os.Getenv("MOLT_PLUGIN_DIR"); dir != "" {
 		return dir
@@ -113,8 +152,8 @@ func ensureHost() ([]string, error) {
 	}
 
 	launcher := filepath.Join(state, "native-host")
-	script := fmt.Sprintf("#!/bin/sh\nMOLT_PLUGIN_DIR=%s\nMOLT_PLUGIN_STATE_DIR=%s\nexport MOLT_PLUGIN_DIR MOLT_PLUGIN_STATE_DIR\nexec %s host \"$@\"\n",
-		shQuote(pluginDir()), shQuote(state), shQuote(exe))
+	script := fmt.Sprintf("#!/bin/sh\nMOLT_PLUGIN_DIR=%s\nMOLT_PLUGIN_STATE_DIR=%s\nMOLT_DATA_DIR=%s\nexport MOLT_PLUGIN_DIR MOLT_PLUGIN_STATE_DIR MOLT_DATA_DIR\nexec %s host \"$@\"\n",
+		shQuote(pluginDir()), shQuote(state), shQuote(moltDataDir()), shQuote(exe))
 	if err := writeIfChanged(launcher, []byte(script), 0o755); err != nil {
 		return nil, err
 	}

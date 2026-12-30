@@ -26,7 +26,10 @@ const RING = 500;
 
 let port = null;
 let bridge = { connected: false, error: null, hostVersion: null, minProtocol: null };
+let backendStatus = null;
 let reconnectTimer = null;
+let reconnectAttempt = 0;
+const RECONNECT_DELAYS_MS = [500, 1000, 2000, 5000];
 // Chrome holds a downloaded update while the service worker lives, and the
 // native port keeps it alive; it is applied once no agent is mid-action.
 let updatePending = false;
@@ -140,10 +143,12 @@ function connect() {
   port.onMessage.addListener(onHostMessage);
   port.onDisconnect.addListener(() => {
     bridge = { connected: false, error: chrome.runtime.lastError?.message || "bridge closed", hostVersion: null, minProtocol: null };
+    backendStatus = null;
     port = null;
     showUpdate();
     if (connecting?.state === "waiting") connecting = { ...connecting, state: "failed", error: "The Molt app bridge closed; try again." };
-    reconnectTimer = setTimeout(connect, 5000);
+    const delay = RECONNECT_DELAYS_MS[Math.min(reconnectAttempt++, RECONNECT_DELAYS_MS.length - 1)];
+    reconnectTimer = setTimeout(connect, delay);
   });
   sendHello();
 }
@@ -170,7 +175,13 @@ function browserName() {
 
 async function onHostMessage(msg) {
   if (msg.type === "ready") {
+    reconnectAttempt = 0;
     bridge = { connected: true, error: null, hostVersion: msg.version, minProtocol: msg.min_protocol ?? null };
+    showUpdate();
+    return;
+  }
+  if (msg.type === "backend_status") {
+    backendStatus = msg.status || null;
     showUpdate();
     return;
   }
@@ -194,12 +205,21 @@ async function onHostMessage(msg) {
   port?.postMessage(reply);
 }
 
+function wakeBridge() {
+  if (!port) connect();
+  else port.postMessage({ type: "check_status" });
+}
+
 chrome.runtime.onStartup.addListener(connect);
 chrome.runtime.onInstalled.addListener(connect);
-chrome.alarms.create("molt-reconnect", { periodInMinutes: 0.5 });
+chrome.windows?.onFocusChanged?.addListener(wakeBridge);
+chrome.tabs?.onActivated?.addListener(wakeBridge);
+// Chrome Web Store builds clamp alarms below 1 minute; pair a valid 1-minute
+// alarm with fast backoff timers and window/tab wake listeners for sleep/wake.
+chrome.alarms.create("molt-reconnect", { periodInMinutes: 1 });
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name !== "molt-reconnect") return;
-  connect();
+  wakeBridge();
   applyPendingUpdate();
 });
 chrome.runtime.onUpdateAvailable.addListener(() => {
@@ -218,12 +238,24 @@ const currentUpdate = () => extensionUpdate(bridge, { version: VERSION, protocol
 // the bridge refuses this one, amber when it still works.
 function showUpdate() {
   const update = currentUpdate();
-  chrome.action.setBadgeText({ text: update ? "!" : "" });
-  chrome.action.setTitle({ title: update ? `Molt Code: update this extension to v${update.expected}` : "Molt Code" });
-  if (!update) return;
-  const required = update.state === "required";
-  chrome.action.setBadgeBackgroundColor({ color: required ? "#e5484d" : "#ffc53d" });
-  chrome.action.setBadgeTextColor({ color: required ? "#ffffff" : "#1c2024" });
+  if (update) {
+    const required = update.state === "required";
+    chrome.action.setBadgeText({ text: "!" });
+    chrome.action.setTitle({ title: `Molt Code: update this extension to v${update.expected}` });
+    chrome.action.setBadgeBackgroundColor({ color: required ? "#e5484d" : "#ffc53d" });
+    chrome.action.setBadgeTextColor({ color: required ? "#ffffff" : "#1c2024" });
+    return;
+  }
+  if (pairing && (!bridge.connected || (backendStatus && backendStatus.usable === false))) {
+    const why = !bridge.connected ? "local bridge disconnected" : backendStatus.message || "not connected to Molt";
+    chrome.action.setBadgeText({ text: "!" });
+    chrome.action.setTitle({ title: `Molt Code: ${why}` });
+    chrome.action.setBadgeBackgroundColor({ color: "#ffc53d" });
+    chrome.action.setBadgeTextColor({ color: "#1c2024" });
+    return;
+  }
+  chrome.action.setBadgeText({ text: "" });
+  chrome.action.setTitle({ title: "Molt Code" });
 }
 
 function applyPendingUpdate() {
@@ -1474,14 +1506,24 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg?.molt === "state") {
     ready.then(async () => {
       if (!port) connect();
+      else port.postMessage({ type: "check_status" });
       // A build that carries auth offers it from the first screen (`direct`).
       const config = await authSettings();
       const direct = !!config && !account;
       const offered = direct || authRequired || authSignIn || authError;
+      const update = currentUpdate();
+      const usable = !!(
+        bridge.connected &&
+        pairing &&
+        (!backendStatus || backendStatus.usable === true) &&
+        update?.state !== "required"
+      );
       sendResponse({
         bridge,
+        backendStatus,
+        usable,
         version: VERSION,
-        update: currentUpdate(),
+        update,
         updatePending,
         unpacked: await unpacked,
         account: account && { email: account.user.email, name: account.user.name },

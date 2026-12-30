@@ -245,3 +245,41 @@ test("without the ask the popup is as before", async () => {
   assert.equal(p.el("connect-detail").textContent, "Until then no agent can use this browser.");
   assert.ok(!p.visible("connect-error"));
 });
+
+test("one truth: stored pairing never shows Connected when bridge is down or Molt rejects the pairing", async (t) => {
+  const fake = await boot(t, {});
+  assert.equal((await state(fake)).usable, true);
+
+  // Molt backend reports stale pairing (e.g. Molt unpaired/reset while Chrome was closed).
+  fake.port.deliver({
+    type: "backend_status",
+    status: {
+      usable: false,
+      code: "pair_mismatch",
+      message: "Chrome holds an older connection that Molt on Mac Main Pro no longer has.",
+      fix: "In Chrome on Mac Main Pro, open the Molt extension, click Connect, then click Allow in the Molt app.",
+      machine_name: "Mac Main Pro",
+      pending_request: false,
+    },
+  });
+  const mismatchState = await state(fake);
+  assert.equal(mismatchState.usable, false);
+
+  const pMismatch = await renderPopup(mismatchState);
+  assert.equal(pMismatch.el("step-connect").className, "current");
+  assert.ok(pMismatch.el("connect-detail").textContent.includes("older connection"));
+  assert.ok(pMismatch.el("connect-detail").textContent.includes("click Connect, then click Allow"));
+  assert.ok(pMismatch.visible("connect"), "Connect button is offered directly without disconnecting first");
+  assert.ok(!pMismatch.visible("tab-section"));
+
+  // Disconnected bridge with stored pairing also never claims Connected.
+  const down = await renderPopup(
+    popupState({
+      bridge: { connected: false, error: "closed", hostVersion: null, minProtocol: null },
+      usable: false,
+      pairing: { email: "me@example.com", machine_name: "Mac Main Pro", paired_at: 1 },
+    })
+  );
+  assert.notEqual(down.el("step-connect").className, "done");
+  assert.ok(down.el("connect-detail").textContent.includes("Waiting for the Molt app bridge to reconnect"));
+});

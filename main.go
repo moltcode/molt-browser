@@ -405,8 +405,8 @@ type response struct {
 
 var errNotConnected = errors.New("not connected")
 
-// Methods the extension accepts without a grant.
-var grantFree = map[string]bool{"hello": true, "reload_extension": true, "next_connect": true, "connect_accept": true, "connect_deny": true, "unpair": true}
+// Methods the extension/host accepts without a grant.
+var grantFree = map[string]bool{"hello": true, "backend_status": true, "reload_extension": true, "next_connect": true, "connect_accept": true, "connect_deny": true, "unpair": true}
 
 func request(method string, params map[string]any, grant string, timeout time.Duration) (response, error) {
 	var resp response
@@ -449,23 +449,23 @@ func timeoutFlag(a args) time.Duration {
 // backend signs only while this machine's signed-in Molt user is the one
 // Chrome is paired with.
 func fetchGrant() (string, error) {
-	url := os.Getenv("MOLT_BROWSER_GRANT_URL")
+	grantURL := os.Getenv("MOLT_BROWSER_GRANT_URL")
 	lease := os.Getenv("MOLT_BROWSER_LEASE")
 	session := os.Getenv("MOLTCODE_SESSION_ID")
-	if url == "" || lease == "" || session == "" {
+	if grantURL == "" || lease == "" || session == "" {
 		return "", errors.New("no_grant: molt-browser drives Chrome only from a Molt agent session (MOLT_BROWSER_LEASE is not set)")
 	}
 	body, _ := json.Marshal(map[string]string{"session_id": session, "lease": lease})
-	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(body))
+	resp, err := postGrantRequest(grantURL, body)
 	if err != nil {
-		return "", fmt.Errorf("no_grant: %v", err)
+		// If Molt restarted onto a new loopback port, recover from local_backend.json.
+		if base, ok := localBackendBaseURL(); ok {
+			fallbackURL := base + "/api/browser/grant"
+			if fallbackURL != grantURL {
+				resp, err = postGrantRequest(fallbackURL, body)
+			}
+		}
 	}
-	req.Header.Set("Content-Type", "application/json")
-	if token := os.Getenv("MOLTCODE_AUTH_TOKEN"); token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
-	client := &http.Client{Timeout: 10 * time.Second}
-	resp, err := client.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("no_grant: could not reach the Molt backend: %v", err)
 	}
@@ -489,6 +489,33 @@ func fetchGrant() (string, error) {
 	return r.Grant, nil
 }
 
+func postGrantRequest(grantURL string, body []byte) (*http.Response, error) {
+	req, err := http.NewRequest(http.MethodPost, grantURL, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if token := os.Getenv("MOLTCODE_AUTH_TOKEN"); token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	client := &http.Client{Timeout: 10 * time.Second}
+	return client.Do(req)
+}
+
+func notConnectedSummary() (string, *backendStatus) {
+	if bs, ok := queryLocalBackendStatus(nil, true); ok {
+		if bs.Code == "not_connected_here" || bs.Code == "waiting_for_allow" {
+			text := strings.TrimSpace(bs.Message + " " + bs.Fix)
+			return fmt.Sprintf("%s: %s", bs.Code, text), &bs
+		}
+		if bs.MachineName != "" {
+			return fmt.Sprintf("the Molt Chrome extension is not connected on %s. Open Chrome on %s with the extension installed (molt-browser setup shows how), click Connect, then click Allow in the Molt app.", bs.MachineName, bs.MachineName), &bs
+		}
+		return "the Molt Chrome extension is not connected. Open Chrome with the extension installed (molt-browser setup shows how), then retry.", &bs
+	}
+	return "the Molt Chrome extension is not connected. Open Chrome with the extension installed (molt-browser setup shows how), then retry.", nil
+}
+
 func call(method string, params map[string]any, a args) json.RawMessage {
 	grant := ""
 	if !grantFree[method] {
@@ -500,13 +527,24 @@ func call(method string, params map[string]any, a args) json.RawMessage {
 	}
 	resp, err := request(method, params, grant, timeoutFlag(a))
 	if errors.Is(err, errNotConnected) {
-		fatalf("the Molt Chrome extension is not connected. Open Chrome with the extension installed (molt-browser setup shows how), then retry.")
+		msg, _ := notConnectedSummary()
+		fatalf("%s", msg)
 	}
 	if err != nil {
 		fatalf("%v", err)
 	}
 	if !resp.OK {
 		if resp.Error != nil {
+			// When Chrome rejects with unpaired/pair_mismatch, enrich from backend status
+			// so Chrome and the agent report the exact same reason and one-step fix.
+			if resp.Error.Code == "unpaired" || resp.Error.Code == "pair_mismatch" {
+				if bsResp, bsErr := request("backend_status", nil, "", 2*time.Second); bsErr == nil && bsResp.OK {
+					var bs backendStatus
+					if json.Unmarshal(bsResp.Result, &bs) == nil && !bs.Usable && bs.Message != "" {
+						fatalf("%s: %s", bs.Code, strings.TrimSpace(bs.Message+" "+bs.Fix))
+					}
+				}
+			}
 			fatalf("%s: %s", resp.Error.Code, resp.Error.Message)
 		}
 		fatalf("request failed")
@@ -518,31 +556,49 @@ func runStatus(a args) {
 	expected := map[string]any{"version": version, "min_protocol": minProtocol}
 	resp, err := request("hello", nil, "", 3*time.Second)
 	if err != nil {
+		msg, bs := notConnectedSummary()
 		if a.has("json") {
-			b, _ := json.Marshal(map[string]any{"connected": false, "expected": expected})
+			out := map[string]any{"connected": false, "usable": false, "expected": expected}
+			if bs != nil {
+				out["backend"] = bs
+			}
+			b, _ := json.Marshal(out)
 			fmt.Println(string(b))
 		} else {
 			fmt.Println("extension: not connected")
-			fmt.Println("Chrome must be running with the Molt extension. Run `molt-browser setup` for install steps.")
+			fmt.Println(msg)
 		}
 		os.Exit(1)
 	}
-	var hello struct {
-		Version  string `json:"version"`
-		Browser  string `json:"browser"`
-		Protocol int    `json:"protocol"`
-		Paired   *struct {
-			Email string `json:"email"`
-		} `json:"paired"`
-	}
+	var hello helloPayload
 	_ = json.Unmarshal(resp.Result, &hello)
 	update := updateNone
 	// An empty hello means the extension has not introduced itself yet.
 	if hello.Version != "" {
 		update = extensionUpdate(hello.Version, hello.Protocol)
 	}
+
+	var bs backendStatus
+	if bsResp, bsErr := request("backend_status", nil, "", 2*time.Second); bsErr == nil && bsResp.OK {
+		_ = json.Unmarshal(bsResp.Result, &bs)
+	} else if direct, ok := queryLocalBackendStatus(hello.Paired, true); ok {
+		bs = direct
+	} else {
+		bs = backendStatus{Usable: hello.Paired != nil && update != updateRequired, Code: "connected"}
+	}
+	if update == updateRequired {
+		bs.Usable = false
+	}
+
 	if a.has("json") {
-		b, _ := json.Marshal(map[string]any{"connected": true, "extension": resp.Result, "expected": expected, "update": update})
+		b, _ := json.Marshal(map[string]any{
+			"connected": true,
+			"usable":    bs.Usable,
+			"extension": resp.Result,
+			"expected":  expected,
+			"update":    update,
+			"backend":   bs,
+		})
 		fmt.Println(string(b))
 		return
 	}
@@ -553,10 +609,20 @@ func runStatus(a args) {
 	switch {
 	case update == updateRequired:
 		fmt.Printf("auth: extension is outdated and cannot check Molt auth; update it to v%s, then run molt-browser reload-extension\n", version)
-	case hello.Paired == nil:
+	case hello.Paired == nil && (bs.Code == "" || bs.Code == "unpaired"):
 		fmt.Println("auth: not connected. In Chrome, open the Molt extension, sign in and click Connect.")
+	case !bs.Usable:
+		fmt.Printf("auth: not connected (%s) — %s\n", bs.Code, strings.TrimSpace(bs.Message+" "+bs.Fix))
 	default:
-		fmt.Printf("auth: connected as %s\n", hello.Paired.Email)
+		who := hello.Paired.Email
+		if who == "" {
+			who = "your Molt account"
+		}
+		if bs.MachineName != "" {
+			fmt.Printf("auth: connected as %s on %s\n", who, bs.MachineName)
+		} else {
+			fmt.Printf("auth: connected as %s\n", who)
+		}
 	}
 }
 

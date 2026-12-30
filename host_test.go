@@ -8,6 +8,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -246,5 +248,71 @@ func TestBuildRequest(t *testing.T) {
 	a, _ = parseArgs([]string{"close", "--tab", "nope"})
 	if _, _, err := buildRequest(a.pos[0], a.pos[1:], a); err == nil {
 		t.Fatal("close with non-numeric --tab must fail")
+	}
+}
+
+func TestFetchGrantRecoversNewBackendPortAfterRestart(t *testing.T) {
+	dir := t.TempDir()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/browser/grant" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Write([]byte(`{"grant":"restarted.grant"}`))
+	}))
+	defer srv.Close()
+
+	_, portStr, _ := net.SplitHostPort(strings.TrimPrefix(srv.URL, "http://"))
+	os.WriteFile(filepath.Join(dir, "local_backend.json"), []byte(`{"port":`+portStr+`}`), 0o600)
+
+	t.Setenv("MOLT_DATA_DIR", dir)
+	t.Setenv("MOLT_BROWSER_GRANT_URL", "http://127.0.0.1:1/api/browser/grant")
+	t.Setenv("MOLTCODE_SESSION_ID", "sess-after-restart")
+	t.Setenv("MOLT_BROWSER_LEASE", "L")
+
+	g, err := fetchGrant()
+	if err != nil || g != "restarted.grant" {
+		t.Fatalf("expected port recovery grant, got %q err=%v", g, err)
+	}
+}
+
+func TestMultiProfileSocketProtectionAndSelfHealing(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "mb-sock-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	sock := filepath.Join(dir, "bridge.sock")
+
+	// Profile A is paired and owns bridge.sock.
+	hostA := newHostState(io.Discard)
+	hostA.sockPath = sock
+	hostA.hello = json.RawMessage(`{"type":"hello","version":"0.4.6","protocol":3,"paired":{"pair_id":"p1","kid":"k1","user_id":"u1"}}`)
+	hostA.parsed = helloPayload{Version: "0.4.6", Protocol: 3, Paired: &helloPaired{PairID: "p1", Kid: "k1", UserID: "u1"}}
+	hostA.proto = 3
+	if err := hostA.claimSocket(sock); err != nil {
+		t.Fatalf("claimSocket A: %v", err)
+	}
+	defer hostA.releaseSocket()
+
+	if !existingSocketPaired(sock) {
+		t.Fatal("expected existingSocketPaired to detect paired Profile A")
+	}
+
+	// Unpaired Profile B yields instead of stealing bridge.sock, and reports other_profile_active.
+	hostB := newHostState(io.Discard)
+	hostB.sockPath = sock
+	hostB.ownsSocket = false
+	hostB.hello = json.RawMessage(`{"type":"hello","version":"0.4.6","protocol":3,"paired":null}`)
+	bs := hostB.queryBackendStatus(false)
+	if bs.Usable || bs.Code != "other_profile_active" {
+		t.Fatalf("expected other_profile_active on yielded profile, got %+v", bs)
+	}
+
+	// Simulate bridge.sock accidentally unlinked on disk: Profile A self-heals on checkSocketHealth.
+	_ = os.Remove(sock)
+	hostA.checkSocketHealth(sock)
+	if !existingSocketPaired(sock) {
+		t.Fatal("expected Profile A to re-bind missing bridge.sock automatically")
 	}
 }
