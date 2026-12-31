@@ -28,6 +28,7 @@ let port = null;
 let bridge = { connected: false, error: null, hostVersion: null, minProtocol: null, supportsProof: false };
 let backendStatus = null;
 let pairingEpoch = 1;
+let lastStatusSeq = 0;
 let reconnectTimer = null;
 let reconnectAttempt = 0;
 const RECONNECT_DELAYS_MS = [500, 1000, 2000, 5000];
@@ -144,6 +145,7 @@ function connect() {
   port.onMessage.addListener(onHostMessage);
   port.onDisconnect.addListener(() => {
     pairingEpoch += 1;
+    lastStatusSeq = 0;
     bridge = { connected: false, error: chrome.runtime.lastError?.message || "bridge closed", hostVersion: null, minProtocol: null, supportsProof: false };
     backendStatus = null;
     port = null;
@@ -223,6 +225,7 @@ async function onHostMessage(msg) {
     };
     if (supportsProof) {
       backendStatus = null;
+      lastStatusSeq = 0;
       sendPairingProof();
     } else {
       setLegacyHostStatus();
@@ -237,6 +240,10 @@ async function onHostMessage(msg) {
     const currentPairId = pairing?.pair_id || null;
     const messagePairId = msg.pair_id || null;
     if (messagePairId !== currentPairId) return;
+    if (typeof msg.seq === "number" && msg.seq > 0) {
+      if (msg.seq < lastStatusSeq) return;
+      lastStatusSeq = msg.seq;
+    }
     backendStatus = msg.status
       ? { ...msg.status, epoch: msg.epoch, pair_id: messagePairId }
       : null;
@@ -872,6 +879,7 @@ async function setReconnect(on) {
 async function storePairing(next) {
   const previous = pairing;
   pairingEpoch += 1;
+  lastStatusSeq = 0;
   backendStatus = null;
   pairing = { ...next, paired_at: Date.now() };
   await chrome.storage.local.set({ pairing });
@@ -887,6 +895,7 @@ async function storePairing(next) {
 
 async function clearPairing() {
   pairingEpoch += 1;
+  lastStatusSeq = 0;
   backendStatus = null;
   pairing = null;
   await chrome.storage.local.remove("pairing");

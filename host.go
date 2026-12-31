@@ -139,10 +139,9 @@ type hostState struct {
 
 var inProcessSocketLocks sync.Map
 
-func withSocketPathLock(sock string, fn func()) {
+func withSocketPathLock(sock string, fn func() error) error {
 	if sock == "" {
-		fn()
-		return
+		return fn()
 	}
 	muAny, _ := inProcessSocketLocks.LoadOrStore(sock, &sync.Mutex{})
 	mu := muAny.(*sync.Mutex)
@@ -150,14 +149,18 @@ func withSocketPathLock(sock string, fn func()) {
 	defer mu.Unlock()
 
 	lockFile, err := os.OpenFile(sock+".lock", os.O_CREATE|os.O_RDWR, 0o600)
-	if err == nil {
-		_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX)
-		defer func() {
-			_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
-			_ = lockFile.Close()
-		}()
+	if err != nil {
+		return fmt.Errorf("socket lock open %s.lock: %w", sock, err)
 	}
-	fn()
+	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX); err != nil {
+		_ = lockFile.Close()
+		return fmt.Errorf("socket lock acquire %s.lock: %w", sock, err)
+	}
+	defer func() {
+		_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
+		_ = lockFile.Close()
+	}()
+	return fn()
 }
 
 func runHost() {
@@ -260,13 +263,12 @@ func (h *hostState) hasPendingConnect() bool {
 }
 
 func (h *hostState) claimSocket(sock string) error {
-	var claimErr error
-	withSocketPathLock(sock, func() {
+	return withSocketPathLock(sock, func() error {
 		h.mu.Lock()
 		if h.ownsSocket && h.ln != nil && h.boundStat != nil {
 			if cur, err := os.Lstat(sock); err == nil && os.SameFile(h.boundStat, cur) {
 				h.mu.Unlock()
-				return
+				return nil
 			}
 		}
 		oldLn := h.ln
@@ -281,8 +283,7 @@ func (h *hostState) claimSocket(sock string) error {
 		_ = os.Remove(sock)
 		ln, err := net.Listen("unix", sock)
 		if err != nil {
-			claimErr = err
-			return
+			return err
 		}
 		// Never let Go's UnixListener unlink `sock` by path on Close(): if a newer
 		// Chrome profile replaces `sock` with a new inode, closing our old listener
@@ -308,36 +309,35 @@ func (h *hostState) claimSocket(sock string) error {
 				go h.serve(conn)
 			}
 		}(ln)
+		return nil
 	})
-	return claimErr
 }
 
 func (h *hostState) releaseSocket() {
 	h.mu.Lock()
+	ln := h.ln
+	bound := h.boundStat
 	sock := h.sockPath
+	owned := h.ownsSocket
+	h.ln = nil
+	h.ownsSocket = false
+	h.boundStat = nil
 	h.mu.Unlock()
 
-	withSocketPathLock(sock, func() {
-		h.mu.Lock()
-		ln := h.ln
-		bound := h.boundStat
-		owned := h.ownsSocket
-		h.ln = nil
-		h.ownsSocket = false
-		h.boundStat = nil
-		h.mu.Unlock()
-
-		if ln != nil {
-			_ = ln.Close()
+	if ln != nil {
+		_ = ln.Close()
+	}
+	if !owned || sock == "" || bound == nil {
+		return
+	}
+	// Under the cross-process socket lock, remove `sock` only if the lock is
+	// held and `sock` is still the exact inode this host created; if the lock
+	// cannot be acquired, fail closed and leave `sock` untouched.
+	_ = withSocketPathLock(sock, func() error {
+		if cur, err := os.Lstat(sock); err == nil && os.SameFile(bound, cur) {
+			_ = os.Remove(sock)
 		}
-		// Under the cross-process socket lock, remove `sock` only if it is still
-		// the exact inode this host created; a concurrent takeover cannot slip in
-		// between `Lstat` and `Remove`.
-		if owned && sock != "" && bound != nil {
-			if cur, err := os.Lstat(sock); err == nil && os.SameFile(bound, cur) {
-				_ = os.Remove(sock)
-			}
-		}
+		return nil
 	})
 }
 
@@ -824,18 +824,18 @@ func (h *hostState) syncBackendStatus(force bool) {
 	payload, _ := json.Marshal(map[string]any{
 		"type":    "backend_status",
 		"epoch":   snapEpoch,
+		"seq":     mySeq,
 		"pair_id": pairIDVal,
 		"status":  status,
 	})
 	same := !force && bytes.Equal(h.lastStatus, payload)
 	if !same {
 		h.lastStatus = payload
-	}
-	h.mu.Unlock()
-
-	if !same {
+		// Hold h.mu while writing to h.out (lock order h.mu -> h.outMu) so an
+		// earlier status check can never interleave its write after a newer one.
 		_ = h.send(payload)
 	}
+	h.mu.Unlock()
 }
 
 func (h *hostState) send(msg []byte) error {

@@ -849,3 +849,50 @@ func TestCrossProcessSocketTakeoverNeverUnlinksWinningProfilesSocket(t *testing.
 		winner.releaseSocket()
 	}
 }
+
+func TestFailedSocketFileLockRefusesTakeoverAndPreservesExistingSocket(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "mb-lockfail-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	sock := filepath.Join(dir, "bridge.sock")
+
+	hostA := newHostState(io.Discard)
+	hostA.sockPath = sock
+	pA := helloPayload{Version: "0.4.6", Protocol: 3, Paired: &helloPaired{PairID: "host-A", Kid: "kA", UserID: "u1"}}
+	hostA.hello = sanitizeHello(pA)
+	hostA.parsed = pA
+	hostA.proto = 3
+	if err := hostA.claimSocket(sock); err != nil {
+		t.Fatalf("hostA claimSocket: %v", err)
+	}
+	defer func() {
+		_ = os.RemoveAll(sock + ".lock")
+		hostA.releaseSocket()
+	}()
+
+	// Break the lock path by replacing `bridge.sock.lock` with a directory so `os.OpenFile` fails!
+	_ = os.Remove(sock + ".lock")
+	if err := os.Mkdir(sock+".lock", 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	hostB := newHostState(io.Discard)
+	hostB.sockPath = sock
+	pB := helloPayload{Version: "0.4.6", Protocol: 3, Paired: &helloPaired{PairID: "host-B", Kid: "kB", UserID: "u1"}}
+	hostB.hello = sanitizeHello(pB)
+	hostB.parsed = pB
+	hostB.proto = 3
+	if err := hostB.claimSocket(sock); err == nil {
+		t.Fatal("expected hostB.claimSocket to fail when socket lock cannot be opened")
+	}
+
+	// Host A's socket MUST remain intact and still serve Host A's hello!
+	if _, stErr := os.Lstat(sock); stErr != nil {
+		t.Fatalf("existing socket was removed despite failed lock: %v", stErr)
+	}
+	if !existingSocketPaired(sock) {
+		t.Fatal("expected Host A's socket to remain live when Host B failed to acquire lock")
+	}
+}

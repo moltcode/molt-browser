@@ -398,8 +398,29 @@ test("delayed positive verdicts from a previous pairing or previous epoch are ne
   fake.port.deliver({
     type: "backend_status",
     epoch: secondProof.epoch,
+    seq: 10,
     pair_id: request.request_id,
     status: { usable: true, code: "connected", machine_name: "mac", pending_request: false },
   });
   assert.equal((await state(fake)).usable, true);
+
+  // Within the SAME pairing and epoch, once a newer seq (11: molt_signed_out) arrives,
+  // a delayed older seq (9: connected) MUST NOT flip usable back to true!
+  fake.port.deliver({
+    type: "backend_status",
+    epoch: secondProof.epoch,
+    seq: 11,
+    pair_id: request.request_id,
+    status: { usable: false, code: "molt_signed_out", message: "Molt is signed out.", pending_request: false },
+  });
+  assert.equal((await state(fake)).usable, false);
+
+  fake.port.deliver({
+    type: "backend_status",
+    epoch: secondProof.epoch,
+    seq: 9,
+    pair_id: request.request_id,
+    status: { usable: true, code: "connected", machine_name: "mac", pending_request: false },
+  });
+  assert.equal((await state(fake)).usable, false);
 });
