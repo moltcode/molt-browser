@@ -29,6 +29,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -93,6 +94,11 @@ type pendingConnect struct {
 	expiresAt   time.Time
 }
 
+type pairingProofMsg struct {
+	Epoch  int64        `json:"epoch"`
+	Paired *helloPaired `json:"paired"`
+}
+
 type backendStatus struct {
 	Usable            bool     `json:"usable"`
 	Code              string   `json:"code"`
@@ -104,15 +110,19 @@ type backendStatus struct {
 }
 
 type hostState struct {
-	out     io.Writer
-	outMu   sync.Mutex
-	nextID  atomic.Int64
-	mu      sync.Mutex
-	waiting map[string]chan json.RawMessage
-	hello   json.RawMessage
-	parsed  helloPayload
-	proto   int
-	helloCh chan struct{}
+	out                io.Writer
+	outMu              sync.Mutex
+	nextID             atomic.Int64
+	mu                 sync.Mutex
+	waiting            map[string]chan json.RawMessage
+	hello              json.RawMessage
+	parsed             helloPayload
+	proof              *helloPaired
+	extEpoch           int64
+	authGen            uint64
+	supportsStatusPush bool
+	proto              int
+	helloCh            chan struct{}
 	// Socket ownership across multiple Chrome profiles / restarts.
 	sockPath   string
 	ln         net.Listener
@@ -123,6 +133,29 @@ type hostState struct {
 	connect    *pendingConnect
 	changed    chan struct{}
 	lastStatus []byte
+}
+
+var inProcessSocketLocks sync.Map
+
+func withSocketPathLock(sock string, fn func()) {
+	if sock == "" {
+		fn()
+		return
+	}
+	muAny, _ := inProcessSocketLocks.LoadOrStore(sock, &sync.Mutex{})
+	mu := muAny.(*sync.Mutex)
+	mu.Lock()
+	defer mu.Unlock()
+
+	lockFile, err := os.OpenFile(sock+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+	if err == nil {
+		_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX)
+		defer func() {
+			_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
+			_ = lockFile.Close()
+		}()
+	}
+	fn()
 }
 
 func runHost() {
@@ -141,8 +174,15 @@ func runHost() {
 	h.sockPath = sock
 	h.ownsSocket = false
 
-	// Tell the extension the bridge binary is up right away so it sends `hello`.
-	ready, _ := json.Marshal(map[string]any{"type": "ready", "version": version, "min_protocol": minProtocol, "pid": os.Getpid()})
+	// Tell the extension the bridge binary is up right away and advertise
+	// capability-gated pairing proof delivery so secrets never go in `hello`.
+	ready, _ := json.Marshal(map[string]any{
+		"type":         "ready",
+		"version":      version,
+		"min_protocol": minProtocol,
+		"capabilities": []string{"pairing_proof_v1"},
+		"pid":          os.Getpid(),
+	})
 	if err := h.send(ready); err != nil {
 		log.Printf("ready: %v", err)
 	}
@@ -218,74 +258,85 @@ func (h *hostState) hasPendingConnect() bool {
 }
 
 func (h *hostState) claimSocket(sock string) error {
-	h.mu.Lock()
-	if h.ownsSocket && h.ln != nil && h.boundStat != nil {
-		if cur, err := os.Lstat(sock); err == nil && os.SameFile(h.boundStat, cur) {
-			h.mu.Unlock()
-			return nil
-		}
-	}
-	oldLn := h.ln
-	h.ln = nil
-	h.ownsSocket = false
-	h.boundStat = nil
-	h.mu.Unlock()
-	if oldLn != nil {
-		_ = oldLn.Close()
-	}
-
-	_ = os.Remove(sock)
-	ln, err := net.Listen("unix", sock)
-	if err != nil {
-		return err
-	}
-	// Never let Go's UnixListener unlink `sock` by path on Close(): if a newer
-	// Chrome profile replaces `sock` with a new inode, closing our old listener
-	// must leave the newer profile's socket untouched.
-	if ul, ok := ln.(*net.UnixListener); ok {
-		ul.SetUnlinkOnClose(false)
-	}
-	_ = os.Chmod(sock, 0o600)
-	fi, _ := os.Lstat(sock)
-
-	h.mu.Lock()
-	h.ln = ln
-	h.boundStat = fi
-	h.ownsSocket = true
-	h.mu.Unlock()
-
-	go func(listener net.Listener) {
-		for {
-			conn, err := listener.Accept()
-			if err != nil {
+	var claimErr error
+	withSocketPathLock(sock, func() {
+		h.mu.Lock()
+		if h.ownsSocket && h.ln != nil && h.boundStat != nil {
+			if cur, err := os.Lstat(sock); err == nil && os.SameFile(h.boundStat, cur) {
+				h.mu.Unlock()
 				return
 			}
-			go h.serve(conn)
 		}
-	}(ln)
-	return nil
+		oldLn := h.ln
+		h.ln = nil
+		h.ownsSocket = false
+		h.boundStat = nil
+		h.mu.Unlock()
+		if oldLn != nil {
+			_ = oldLn.Close()
+		}
+
+		_ = os.Remove(sock)
+		ln, err := net.Listen("unix", sock)
+		if err != nil {
+			claimErr = err
+			return
+		}
+		// Never let Go's UnixListener unlink `sock` by path on Close(): if a newer
+		// Chrome profile replaces `sock` with a new inode, closing our old listener
+		// must leave the newer profile's socket untouched.
+		if ul, ok := ln.(*net.UnixListener); ok {
+			ul.SetUnlinkOnClose(false)
+		}
+		_ = os.Chmod(sock, 0o600)
+		fi, _ := os.Lstat(sock)
+
+		h.mu.Lock()
+		h.ln = ln
+		h.boundStat = fi
+		h.ownsSocket = true
+		h.mu.Unlock()
+
+		go func(listener net.Listener) {
+			for {
+				conn, err := listener.Accept()
+				if err != nil {
+					return
+				}
+				go h.serve(conn)
+			}
+		}(ln)
+	})
+	return claimErr
 }
 
 func (h *hostState) releaseSocket() {
 	h.mu.Lock()
-	ln := h.ln
-	bound := h.boundStat
 	sock := h.sockPath
-	owned := h.ownsSocket
-	h.ln = nil
-	h.ownsSocket = false
-	h.boundStat = nil
 	h.mu.Unlock()
 
-	if ln != nil {
-		_ = ln.Close()
-	}
-	// Remove the socket file only if it is still the exact inode we created.
-	if owned && sock != "" && bound != nil {
-		if cur, err := os.Lstat(sock); err == nil && os.SameFile(bound, cur) {
-			_ = os.Remove(sock)
+	withSocketPathLock(sock, func() {
+		h.mu.Lock()
+		ln := h.ln
+		bound := h.boundStat
+		owned := h.ownsSocket
+		h.ln = nil
+		h.ownsSocket = false
+		h.boundStat = nil
+		h.mu.Unlock()
+
+		if ln != nil {
+			_ = ln.Close()
 		}
-	}
+		// Under the cross-process socket lock, remove `sock` only if it is still
+		// the exact inode this host created; a concurrent takeover cannot slip in
+		// between `Lstat` and `Remove`.
+		if owned && sock != "" && bound != nil {
+			if cur, err := os.Lstat(sock); err == nil && os.SameFile(bound, cur) {
+				_ = os.Remove(sock)
+			}
+		}
+	})
 }
 
 func (h *hostState) maintainSocketAndStatus(sock string, done <-chan struct{}) {
@@ -465,6 +516,20 @@ func (h *hostState) readExtension(r io.Reader) {
 			go h.syncBackendStatus(true)
 			continue
 		}
+		if head.Type == "pairing_proof" {
+			var msg pairingProofMsg
+			_ = json.Unmarshal(buf, &msg)
+			h.mu.Lock()
+			h.proof = msg.Paired
+			h.extEpoch = msg.Epoch
+			h.supportsStatusPush = true
+			h.authGen++
+			h.lastStatus = nil
+			h.mu.Unlock()
+			// Never log proof contents.
+			go h.syncBackendStatus(true)
+			continue
+		}
 		if head.Type == "hello" {
 			var hello helloPayload
 			_ = json.Unmarshal(buf, &hello)
@@ -473,13 +538,21 @@ func (h *hostState) readExtension(r io.Reader) {
 			h.hello = pub
 			h.parsed = hello
 			h.proto = hello.Protocol
+			if hello.Paired == nil || (h.proof != nil && h.proof.PairID != hello.Paired.PairID) {
+				h.proof = nil
+			}
+			h.authGen++
+			h.lastStatus = nil
+			pushStatus := h.supportsStatusPush
 			h.mu.Unlock()
 			if !helloSignaled {
 				helloSignaled = true
 				close(h.helloCh)
 			}
 			log.Printf("hello %s", pub)
-			go h.syncBackendStatus(true)
+			if pushStatus {
+				go h.syncBackendStatus(true)
+			}
 			continue
 		}
 		h.mu.Lock()
@@ -527,12 +600,42 @@ func (h *hostState) activeConnectProof() *pendingConnectProof {
 	return &parsed
 }
 
+func (h *hostState) snapshotPairedProof() (*helloPaired, bool, uint64, int64, string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	gen := h.authGen
+	epoch := h.extEpoch
+	var pairID string
+	if h.parsed.Paired != nil {
+		pairID = h.parsed.Paired.PairID
+	}
+	if h.proof != nil && (pairID == "" || h.proof.PairID == pairID) {
+		cp := *h.proof
+		if pairID == "" {
+			pairID = cp.PairID
+		}
+		return &cp, false, gen, epoch, pairID
+	}
+	if h.parsed.Paired != nil {
+		cp := *h.parsed.Paired
+		hasInlineProof := cp.StatusToken != "" || (cp.PublicKey != "" && cp.BrowserInstallID != "")
+		return &cp, !hasInlineProof, gen, epoch, pairID
+	}
+	return nil, false, gen, epoch, ""
+}
+
 func (h *hostState) queryBackendStatus(includePeers bool) backendStatus {
+	st, _, _, _ := h.queryBackendStatusSnapshot(includePeers)
+	return st
+}
+
+func (h *hostState) queryBackendStatusSnapshot(includePeers bool) (backendStatus, uint64, int64, string) {
 	h.mu.Lock()
 	owned := h.ownsSocket
-	hello := h.parsed
 	hasHello := h.hello != nil
 	h.mu.Unlock()
+
+	paired, awaitingProof, gen, epoch, pairID := h.snapshotPairedProof()
 
 	if !owned {
 		return backendStatus{
@@ -540,7 +643,7 @@ func (h *hostState) queryBackendStatus(includePeers bool) backendStatus {
 			Code:    "other_profile_active",
 			Message: "Another Chrome profile is connected to Molt on this computer.",
 			Fix:     "Click Connect in this Chrome profile's Molt extension to switch Molt here.",
-		}
+		}, gen, epoch, pairID
 	}
 	if !hasHello {
 		return backendStatus{
@@ -548,26 +651,34 @@ func (h *hostState) queryBackendStatus(includePeers bool) backendStatus {
 			Code:    "extension_not_ready",
 			Message: "The Molt Chrome extension is still starting.",
 			Fix:     "Retry in a moment.",
-		}
+		}, gen, epoch, pairID
 	}
 	reqProof := h.activeConnectProof()
-	if (hello.Paired == nil || hello.Paired.PairID == "") && reqProof == nil {
+	if (paired == nil || paired.PairID == "") && reqProof == nil {
 		return backendStatus{
 			Usable:  false,
 			Code:    "unpaired",
 			Message: "Chrome is not connected to Molt.",
 			Fix:     "In Chrome, open the Molt extension, sign in if needed, click Connect, then click Allow in the Molt app.",
-		}
+		}, gen, epoch, pairID
 	}
-	if status, ok := queryLocalBackendStatus(hello.Paired, reqProof, includePeers); ok {
-		return status
+	if awaitingProof && reqProof == nil {
+		return backendStatus{
+			Usable:  false,
+			Code:    "verifying_connection",
+			Message: "Checking connection with the Molt app.",
+			Fix:     "Open the Molt extension in Chrome if this does not clear.",
+		}, gen, epoch, pairID
+	}
+	if status, ok := queryLocalBackendStatus(paired, reqProof, includePeers); ok {
+		return status, gen, epoch, pairID
 	}
 	return backendStatus{
 		Usable:  false,
 		Code:    "molt_not_running",
 		Message: "The Molt app is not running on this computer.",
 		Fix:     "Open the Molt app on this computer; Chrome reconnects automatically.",
-	}
+	}, gen, epoch, pairID
 }
 
 func queryLocalBackendStatus(paired *helloPaired, reqProof *pendingConnectProof, includePeers bool) (backendStatus, bool) {
@@ -673,11 +784,24 @@ func queryLocalBackendStatus(paired *helloPaired, reqProof *pendingConnectProof,
 }
 
 func (h *hostState) syncBackendStatus(force bool) {
-	status := h.queryBackendStatus(false)
+	h.mu.Lock()
+	canPush := h.supportsStatusPush
+	h.mu.Unlock()
+	if !canPush {
+		return
+	}
+
+	status, snapGen, snapEpoch, snapPairID := h.queryBackendStatusSnapshot(false)
 
 	// If Molt restarted while Chrome was waiting for Allow, re-arm the pending
 	// connect request so the new Molt backend's `watch` receives it automatically.
 	h.mu.Lock()
+	// Discard delayed / out-of-order HTTP verdicts when the extension's pairing
+	// generation moved forward while our status request was in flight.
+	if h.authGen != snapGen || !h.supportsStatusPush {
+		h.mu.Unlock()
+		return
+	}
 	if h.connect != nil && h.connect.delivered && time.Now().Before(h.connect.expiresAt) {
 		if status.Code != "molt_not_running" && !status.PendingRequest && time.Since(h.connect.deliveredAt) > 3*time.Second {
 			h.connect.delivered = false
@@ -685,9 +809,15 @@ func (h *hostState) syncBackendStatus(force bool) {
 			h.changed = make(chan struct{})
 		}
 	}
+	var pairIDVal any
+	if snapPairID != "" {
+		pairIDVal = snapPairID
+	}
 	payload, _ := json.Marshal(map[string]any{
-		"type":   "backend_status",
-		"status": status,
+		"type":    "backend_status",
+		"epoch":   snapEpoch,
+		"pair_id": pairIDVal,
+		"status":  status,
 	})
 	same := !force && bytes.Equal(h.lastStatus, payload)
 	if !same {

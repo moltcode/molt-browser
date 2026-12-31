@@ -103,7 +103,12 @@ async function render() {
     detail("connect-detail", "Waiting for the Molt app bridge to reconnect. Agents cannot use this browser yet.");
   } else if (paired && bridged && !bs && !waiting) {
     detail("connect-detail", "Checking connection with the Molt app. Agents cannot use this browser yet.");
-  } else if (bs && !bs.usable && !waiting && (paired || ["other_profile_active", "molt_not_running", "molt_signed_out"].includes(bs.code))) {
+  } else if (
+    bs &&
+    !bs.usable &&
+    !waiting &&
+    (paired || ["other_profile_active", "molt_not_running", "molt_signed_out", "host_update_required"].includes(bs.code))
+  ) {
     detail("connect-detail", [bs.message, bs.fix].filter(Boolean).join(" "));
   } else {
     detail("connect-detail", "Until then no agent can use this browser.");

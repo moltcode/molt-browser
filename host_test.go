@@ -2,8 +2,10 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -11,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -446,5 +449,194 @@ func TestAuthenticatedStatusProofAndFailClosedWithoutBackendVerdict(t *testing.T
 	mode = "ok"
 	if st := host.queryBackendStatus(false); !st.Usable || st.Code != "connected" {
 		t.Fatalf("expected usable=true only on explicit 200 connected verdict, got %+v", st)
+	}
+}
+
+func TestConcurrentSocketTakeoverNeverUnlinksWinningProfilesSocket(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "mb-race-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	sock := filepath.Join(dir, "bridge.sock")
+
+	for round := 0; round < 40; round++ {
+		const losers = 6
+		older := make([]*hostState, losers)
+		for i := 0; i < losers; i++ {
+			h := newHostState(io.Discard)
+			h.sockPath = sock
+			id := fmt.Sprintf("old-%d-%d", round, i)
+			p := helloPayload{Version: "0.4.6", Protocol: 3, Paired: &helloPaired{PairID: id, Kid: "k", UserID: "u1"}}
+			h.hello = sanitizeHello(p)
+			h.parsed = p
+			h.proto = 3
+			older[i] = h
+		}
+		if err := older[0].claimSocket(sock); err != nil {
+			t.Fatalf("round %d initial claim: %v", round, err)
+		}
+
+		winnerID := fmt.Sprintf("winner-%d", round)
+		winner := newHostState(io.Discard)
+		winner.sockPath = sock
+		wp := helloPayload{Version: "0.4.6", Protocol: 3, Paired: &helloPaired{PairID: winnerID, Kid: "kw", UserID: "u1"}}
+		winner.hello = sanitizeHello(wp)
+		winner.parsed = wp
+		winner.proto = 3
+
+		startGate := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := 1; i < losers; i++ {
+			wg.Add(1)
+			go func(h *hostState) {
+				defer wg.Done()
+				<-startGate
+				_ = h.claimSocket(sock)
+				h.releaseSocket()
+			}(older[i])
+		}
+		wg.Add(1)
+		go func(h *hostState) {
+			defer wg.Done()
+			<-startGate
+			h.releaseSocket()
+		}(older[0])
+		close(startGate)
+		wg.Wait()
+
+		// Race the final winner takeover directly against an older host releasing right now.
+		lateOld := newHostState(io.Discard)
+		lateOld.sockPath = sock
+		lp := helloPayload{Version: "0.4.6", Protocol: 3, Paired: &helloPaired{PairID: "late", Kid: "kl", UserID: "u1"}}
+		lateOld.hello = sanitizeHello(lp)
+		lateOld.parsed = lp
+		lateOld.proto = 3
+		if err := lateOld.claimSocket(sock); err != nil {
+			t.Fatalf("round %d lateOld claim: %v", round, err)
+		}
+
+		raceGate := make(chan struct{})
+		var raceWg sync.WaitGroup
+		raceWg.Add(2)
+		go func() {
+			defer raceWg.Done()
+			<-raceGate
+			lateOld.releaseSocket()
+		}()
+		go func() {
+			defer raceWg.Done()
+			<-raceGate
+			if err := winner.claimSocket(sock); err != nil {
+				t.Errorf("round %d winner claim: %v", round, err)
+			}
+		}()
+		close(raceGate)
+		raceWg.Wait()
+
+		// Regardless of which acquired the lock first: if lateOld released AFTER winner claimed,
+		// winner's socket MUST still exist and serve winner's hello!
+		if _, statErr := os.Lstat(sock); statErr != nil {
+			t.Fatalf("round %d: winning socket was unlinked during concurrent releaseSocket: %v", round, statErr)
+		}
+		if !existingSocketPaired(sock) {
+			t.Fatalf("round %d: winning socket is not answering hello after concurrent takeover", round)
+		}
+		winner.releaseSocket()
+	}
+}
+
+func TestDelayedStatusVerdictFromOlderPairingGenerationIsDropped(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("MOLT_DATA_DIR", dir)
+	t.Setenv("MOLT_BROWSER_BACKEND_URL", "")
+
+	enteredPairA := make(chan struct{})
+	releasePairA := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body["pair_id"] == "pair-A" {
+			close(enteredPairA)
+			<-releasePairA
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"usable":true,"code":"connected","message":"Connected A"}`))
+			return
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"usable":false}`))
+	}))
+	defer srv.Close()
+
+	_, portStr, _ := net.SplitHostPort(strings.TrimPrefix(srv.URL, "http://"))
+	_ = os.WriteFile(filepath.Join(dir, "local_backend.json"), []byte(`{"port":`+portStr+`}`), 0o600)
+
+	var outBuf bytes.Buffer
+	host := newHostState(&outBuf)
+
+	// Start with pair-A (epoch 1) through `hello` + `pairing_proof`.
+	helloA := helloPayload{
+		Version:  "0.4.6",
+		Protocol: 3,
+		Paired:   &helloPaired{PairID: "pair-A", Kid: "kA", UserID: "u1"},
+	}
+	host.hello = sanitizeHello(helloA)
+	host.parsed = helloA
+	host.proof = &helloPaired{PairID: "pair-A", Kid: "kA", StatusToken: "tok-A", UserID: "u1"}
+	host.extEpoch = 1
+	host.authGen = 1
+	host.supportsStatusPush = true
+
+	doneA := make(chan struct{})
+	go func() {
+		defer close(doneA)
+		host.syncBackendStatus(true)
+	}()
+
+	<-enteredPairA
+
+	// While pair-A's positive HTTP verdict is in flight, the extension disconnects / switches to pair-B (epoch 2).
+	host.mu.Lock()
+	helloB := helloPayload{
+		Version:  "0.4.6",
+		Protocol: 3,
+		Paired:   &helloPaired{PairID: "pair-B", Kid: "kB", UserID: "u1"},
+	}
+	host.hello = sanitizeHello(helloB)
+	host.parsed = helloB
+	host.proof = &helloPaired{PairID: "pair-B", Kid: "kB", StatusToken: "tok-B", UserID: "u1"}
+	host.extEpoch = 2
+	host.authGen++
+	host.lastStatus = nil
+	host.mu.Unlock()
+
+	host.syncBackendStatus(true)
+
+	// Now pair-A's delayed HTTP 200 `{usable:true}` completes: host MUST drop it!
+	close(releasePairA)
+	<-doneA
+
+	raw := outBuf.Bytes()
+	var msgs []map[string]any
+	for len(raw) >= 4 {
+		n := binary.LittleEndian.Uint32(raw[:4])
+		raw = raw[4:]
+		var m map[string]any
+		if err := json.Unmarshal(raw[:n], &m); err != nil {
+			t.Fatal(err)
+		}
+		msgs = append(msgs, m)
+		raw = raw[n:]
+	}
+	if len(msgs) != 1 {
+		t.Fatalf("expected exactly 1 backend_status message (for pair-B), got %d: %+v", len(msgs), msgs)
+	}
+	if msgs[0]["pair_id"] != "pair-B" || msgs[0]["epoch"] != float64(2) {
+		t.Fatalf("expected message stamped for pair-B epoch 2, got %+v", msgs[0])
+	}
+	st, _ := msgs[0]["status"].(map[string]any)
+	if st["usable"] != false {
+		t.Fatalf("expected pair-B usable=false, got %+v", st)
 	}
 }

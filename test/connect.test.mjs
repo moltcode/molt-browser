@@ -52,12 +52,17 @@ const verifies = async (url, init) => {
 };
 
 // A signed-in extension, optionally paired, with the host bridge up.
-async function boot(t, { pairing = oldPairing, reconnect, fetch } = {}) {
+async function boot(
+  t,
+  { pairing = oldPairing, reconnect, fetch, capabilities = ["pairing_proof_v1"], hostVersion = "0.4.6" } = {}
+) {
   const local = { installId: "b1", account: structuredClone(account) };
   if (pairing) local.pairing = structuredClone(pairing);
   if (reconnect) local.reconnect = true;
   const fake = await loadServiceWorker(t, fakeChrome({ local }), fetch);
-  fake.port.deliver({ type: "ready", version: "0.4.2", min_protocol: 3 });
+  const readyMsg = { type: "ready", version: hostVersion, min_protocol: 3 };
+  if (capabilities !== null) readyMsg.capabilities = capabilities;
+  fake.port.deliver(readyMsg);
   return fake;
 }
 
@@ -262,6 +267,7 @@ test("without the ask the popup is as before", async () => {
 test("one truth: stored pairing never shows Connected without an explicit positive Molt verdict", async (t) => {
   const fake = await boot(t, {});
   // Before Molt answers with an explicit positive verdict, usable MUST be false.
+  const proofMsg = await fake.port.next((m) => m.type === "pairing_proof");
   const initial = await state(fake);
   assert.equal(initial.usable, false);
   const pInitial = await renderPopup(initial);
@@ -271,6 +277,8 @@ test("one truth: stored pairing never shows Connected without an explicit positi
   // Explicit positive verdict from Molt marks the extension Connected.
   fake.port.deliver({
     type: "backend_status",
+    epoch: proofMsg.epoch,
+    pair_id: oldPairing.pair_id,
     status: {
       usable: true,
       code: "connected",
@@ -284,6 +292,8 @@ test("one truth: stored pairing never shows Connected without an explicit positi
   // Molt backend reports stale pairing (e.g. Molt unpaired/reset while Chrome was closed).
   fake.port.deliver({
     type: "backend_status",
+    epoch: proofMsg.epoch,
+    pair_id: oldPairing.pair_id,
     status: {
       usable: false,
       code: "pair_mismatch",
@@ -313,4 +323,83 @@ test("one truth: stored pairing never shows Connected without an explicit positi
   );
   assert.notEqual(down.el("step-connect").className, "done");
   assert.ok(down.el("connect-detail").textContent.includes("Waiting for the Molt app bridge to reconnect"));
+});
+
+test("mixed version: 0.4.6 extension never sends pairing proof in hello or to a 0.4.5 host without capability, and fails closed", async (t) => {
+  const secretPairing = {
+    ...oldPairing,
+    status_token: "reusable-status-secret",
+  };
+  const fake = await boot(t, { pairing: secretPairing, capabilities: null, hostVersion: "0.4.5" });
+  const hello = await fake.port.next((m) => m.type === "hello");
+
+  // Shipped 0.4.5 host logs raw `hello`: verify zero secret/proof fields ever appear in `hello`.
+  assert.deepEqual(Object.keys(hello.paired).sort(), ["email", "kid", "pair_id", "user_id"]);
+  assert.equal(hello.paired.status_token, undefined);
+  assert.equal(hello.paired.public_key, undefined);
+  assert.equal(hello.paired.browser_install_id, undefined);
+
+  // And because 0.4.5 `ready` lacked `pairing_proof_v1`, `pairing_proof` was NEVER sent.
+  assert.equal(fake.port.sent.some((m) => m.type === "pairing_proof"), false);
+
+  const s = await state(fake);
+  assert.equal(s.usable, false);
+  assert.equal(s.backendStatus?.code, "host_update_required");
+  const p = await renderPopup(s);
+  assert.notEqual(p.el("step-connect").className, "done");
+  assert.ok(p.el("connect-detail").textContent.includes("needs an update"));
+});
+
+test("delayed positive verdicts from a previous pairing or previous epoch are never reused by the popup", async (t) => {
+  const fake = await boot(t, { fetch: verifies });
+  const firstProof = await fake.port.next((m) => m.type === "pairing_proof");
+
+  // Pairing r0 was previously confirmed Connected.
+  fake.port.deliver({
+    type: "backend_status",
+    epoch: firstProof.epoch,
+    pair_id: oldPairing.pair_id,
+    status: { usable: true, code: "connected", machine_name: "mac", pending_request: false },
+  });
+  assert.equal((await state(fake)).usable, true);
+
+  // User re-pairs (creating a new pair_id): usable MUST drop to false immediately before the new verdict arrives!
+  const { request, reply } = await connect(fake);
+  assert.equal(reply.ok, true);
+  assert.notEqual(request.request_id, oldPairing.pair_id);
+  const secondProof = fake.port.sent.findLast((m) => m.type === "pairing_proof");
+  assert.ok(secondProof.epoch > firstProof.epoch);
+
+  const rightAfterRepair = await state(fake);
+  assert.equal(rightAfterRepair.usable, false);
+
+  // A delayed positive verdict from oldPairing (r0 / firstProof.epoch) arrives late: MUST be ignored!
+  fake.port.deliver({
+    type: "backend_status",
+    epoch: firstProof.epoch,
+    pair_id: oldPairing.pair_id,
+    status: { usable: true, code: "connected", machine_name: "mac", pending_request: false },
+  });
+  fake.port.deliver({
+    type: "backend_status",
+    epoch: secondProof.epoch,
+    pair_id: oldPairing.pair_id,
+    status: { usable: true, code: "connected", machine_name: "mac", pending_request: false },
+  });
+  fake.port.deliver({
+    type: "backend_status",
+    epoch: firstProof.epoch,
+    pair_id: request.request_id,
+    status: { usable: true, code: "connected", machine_name: "mac", pending_request: false },
+  });
+  assert.equal((await state(fake)).usable, false);
+
+  // Only a positive verdict matching BOTH the current epoch AND current pair_id marks Connected.
+  fake.port.deliver({
+    type: "backend_status",
+    epoch: secondProof.epoch,
+    pair_id: request.request_id,
+    status: { usable: true, code: "connected", machine_name: "mac", pending_request: false },
+  });
+  assert.equal((await state(fake)).usable, true);
 });

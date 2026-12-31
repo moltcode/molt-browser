@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -436,6 +437,15 @@ func request(method string, params map[string]any, grant string, timeout time.Du
 	return resp, nil
 }
 
+func readStdinLineOrEOF() ([]byte, error) {
+	br := bufio.NewReader(io.LimitReader(os.Stdin, 1<<20))
+	line, err := br.ReadBytes('\n')
+	if errors.Is(err, io.EOF) {
+		return line, nil
+	}
+	return line, err
+}
+
 func timeoutFlag(a args) time.Duration {
 	if v, ok := a.flags["timeout"]; ok {
 		if s, err := strconv.ParseFloat(v, 64); err == nil && s > 0 {
@@ -582,7 +592,7 @@ func runStatus(a args) {
 	if bsResp, bsErr := request("backend_status", nil, "", 2*time.Second); bsErr == nil && bsResp.OK {
 		_ = json.Unmarshal(bsResp.Result, &bs)
 		if !bs.Usable && (os.Getenv("MOLT_BROWSER_LEASE") != "" || os.Getenv("MOLTCODE_AUTH_TOKEN") != "") {
-			if direct, ok := queryLocalBackendStatus(hello.Paired, nil, true); ok && len(direct.ConnectedMachines) > 0 {
+			if direct, ok := queryLocalBackendStatus(hello.Paired, nil, true); ok && (bs.Code == "verifying_connection" || len(direct.ConnectedMachines) > 0) {
 				bs = direct
 			}
 		}
@@ -663,12 +673,23 @@ func runWatch(a args) {
 
 func runPairing(cmd string, rest []string, a args) {
 	if len(rest) != 1 {
-		fatalf("usage: molt-browser %s <json|token>", cmd)
+		fatalf("usage: molt-browser %s <json|token|--stdin>", cmd)
+	}
+	arg := rest[0]
+	if arg == "--stdin" || arg == "-" {
+		raw, err := readStdinLineOrEOF()
+		if err != nil {
+			fatalf("reading %s payload from stdin: %v", cmd, err)
+		}
+		arg = strings.TrimSpace(string(raw))
+		if arg == "" {
+			fatalf("empty %s payload on stdin", cmd)
+		}
 	}
 	var params map[string]any
 	method := "unpair"
 	if cmd == "connect" {
-		if err := json.Unmarshal([]byte(rest[0]), &params); err != nil {
+		if err := json.Unmarshal([]byte(arg), &params); err != nil {
 			fatalf("connect answer is not JSON: %v", err)
 		}
 		method = "connect_accept"
@@ -676,7 +697,7 @@ func runPairing(cmd string, rest []string, a args) {
 			method = "connect_deny"
 		}
 	} else {
-		params = map[string]any{"token": rest[0]}
+		params = map[string]any{"token": arg}
 	}
 	resp, err := request(method, params, "", timeoutFlag(a))
 	if errors.Is(err, errNotConnected) {

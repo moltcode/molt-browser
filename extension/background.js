@@ -25,8 +25,9 @@ const IDLE_MS = 15 * 1000;
 const RING = 500;
 
 let port = null;
-let bridge = { connected: false, error: null, hostVersion: null, minProtocol: null };
+let bridge = { connected: false, error: null, hostVersion: null, minProtocol: null, supportsProof: false };
 let backendStatus = null;
+let pairingEpoch = 1;
 let reconnectTimer = null;
 let reconnectAttempt = 0;
 const RECONNECT_DELAYS_MS = [500, 1000, 2000, 5000];
@@ -142,7 +143,8 @@ function connect() {
   port = chrome.runtime.connectNative(HOST);
   port.onMessage.addListener(onHostMessage);
   port.onDisconnect.addListener(() => {
-    bridge = { connected: false, error: chrome.runtime.lastError?.message || "bridge closed", hostVersion: null, minProtocol: null };
+    pairingEpoch += 1;
+    bridge = { connected: false, error: chrome.runtime.lastError?.message || "bridge closed", hostVersion: null, minProtocol: null, supportsProof: false };
     backendStatus = null;
     port = null;
     showUpdate();
@@ -153,9 +155,10 @@ function connect() {
   sendHello();
 }
 
-// Sends pairing metadata and status-proof material over Chrome's private
-// native-messaging pipe to `host.go`; `host.go` strips private proof fields
-// before answering `hello` on `bridge.sock`.
+// No secrets in `hello`: shipped <= 0.4.5 hosts log the raw `hello` message,
+// so `hello` carries only public pairing identifiers. Pairing proof material
+// is sent separately in `sendPairingProof()` ONLY after the host's `ready`
+// message advertises `pairing_proof_v1`.
 function sendHello() {
   ready.then(() => {
     port?.postMessage({
@@ -166,14 +169,40 @@ function sendHello() {
       paired: pairing && {
         pair_id: pairing.pair_id,
         kid: pairing.kid,
-        public_key: pairing.public_key || null,
-        browser_install_id: pairing.browser_install_id || null,
-        status_token: pairing.status_token || null,
         user_id: pairing.user_id,
         email: pairing.email,
       },
     });
   });
+}
+
+function sendPairingProof() {
+  ready.then(() => {
+    if (!port || !bridge.connected || !bridge.supportsProof) return;
+    port.postMessage({
+      type: "pairing_proof",
+      epoch: pairingEpoch,
+      paired: pairing && {
+        pair_id: pairing.pair_id,
+        kid: pairing.kid,
+        public_key: pairing.public_key || null,
+        browser_install_id: pairing.browser_install_id || null,
+        status_token: pairing.status_token || null,
+        user_id: pairing.user_id,
+      },
+    });
+  });
+}
+
+function setLegacyHostStatus() {
+  backendStatus = {
+    usable: false,
+    code: "host_update_required",
+    message: "The local Molt browser bridge needs an update.",
+    fix: "Open or update the Molt desktop app on this computer so it installs the matching browser bridge.",
+    epoch: pairingEpoch,
+    pair_id: pairing?.pair_id || null,
+  };
 }
 
 function browserName() {
@@ -184,12 +213,33 @@ function browserName() {
 async function onHostMessage(msg) {
   if (msg.type === "ready") {
     reconnectAttempt = 0;
-    bridge = { connected: true, error: null, hostVersion: msg.version, minProtocol: msg.min_protocol ?? null };
+    const supportsProof = Array.isArray(msg.capabilities) && msg.capabilities.includes("pairing_proof_v1");
+    bridge = {
+      connected: true,
+      error: null,
+      hostVersion: msg.version,
+      minProtocol: msg.min_protocol ?? null,
+      supportsProof,
+    };
+    if (supportsProof) {
+      backendStatus = null;
+      sendPairingProof();
+    } else {
+      setLegacyHostStatus();
+    }
     showUpdate();
     return;
   }
   if (msg.type === "backend_status") {
-    backendStatus = msg.status || null;
+    await ready;
+    if (!bridge.supportsProof) return;
+    if (msg.epoch !== pairingEpoch) return;
+    const currentPairId = pairing?.pair_id || null;
+    const messagePairId = msg.pair_id || null;
+    if (messagePairId !== currentPairId) return;
+    backendStatus = msg.status
+      ? { ...msg.status, epoch: msg.epoch, pair_id: messagePairId }
+      : null;
     showUpdate();
     return;
   }
@@ -821,18 +871,32 @@ async function setReconnect(on) {
 
 async function storePairing(next) {
   const previous = pairing;
+  pairingEpoch += 1;
+  backendStatus = null;
   pairing = { ...next, paired_at: Date.now() };
   await chrome.storage.local.set({ pairing });
   await setReconnect(false);
   if (previous) for (const tabId of [...sessions.keys()]) await detach(tabId);
   sendHello();
+  if (bridge.connected) {
+    if (bridge.supportsProof) sendPairingProof();
+    else setLegacyHostStatus();
+  }
+  showUpdate();
 }
 
 async function clearPairing() {
+  pairingEpoch += 1;
+  backendStatus = null;
   pairing = null;
   await chrome.storage.local.remove("pairing");
   for (const tabId of [...sessions.keys()]) await detach(tabId);
   sendHello();
+  if (bridge.connected) {
+    if (bridge.supportsProof) sendPairingProof();
+    else setLegacyHostStatus();
+  }
+  showUpdate();
 }
 
 // A build with no auth: sign-in opens the platform's redirect login in a
@@ -1522,9 +1586,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const update = currentUpdate();
       const usable = !!(
         bridge.connected &&
+        bridge.supportsProof &&
         pairing &&
-        backendStatus?.usable === true &&
-        backendStatus?.code === "connected" &&
+        backendStatus &&
+        backendStatus.epoch === pairingEpoch &&
+        backendStatus.pair_id === pairing.pair_id &&
+        backendStatus.usable === true &&
+        backendStatus.code === "connected" &&
         update?.state !== "required"
       );
       sendResponse({
