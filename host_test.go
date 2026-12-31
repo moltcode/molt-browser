@@ -717,6 +717,14 @@ func TestDelayedConnectedVerdictNeverOverwritesNewerSignedOutVerdictForSamePairi
 	if st["usable"] != false || st["code"] != "molt_signed_out" {
 		t.Fatalf("expected final verdict molt_signed_out (usable=false), got %+v", st)
 	}
+
+	// Unchanged status across non-forced polls (`syncBackendStatus(false)`) must NOT re-send to Chrome!
+	beforeLen := outBuf.Len()
+	host.syncBackendStatus(false)
+	host.syncBackendStatus(false)
+	if outBuf.Len() != beforeLen {
+		t.Fatalf("expected unchanged poll status to be deduplicated, wrote %d extra bytes", outBuf.Len()-beforeLen)
+	}
 }
 
 func TestCliConnectAndUnpairStdinFlagsDeliverToBridge(t *testing.T) {

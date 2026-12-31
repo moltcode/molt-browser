@@ -821,16 +821,21 @@ func (h *hostState) syncBackendStatus(force bool) {
 	if snapPairID != "" {
 		pairIDVal = snapPairID
 	}
-	payload, _ := json.Marshal(map[string]any{
-		"type":    "backend_status",
+	dedupKey, _ := json.Marshal(map[string]any{
 		"epoch":   snapEpoch,
-		"seq":     mySeq,
 		"pair_id": pairIDVal,
 		"status":  status,
 	})
-	same := !force && bytes.Equal(h.lastStatus, payload)
+	same := !force && bytes.Equal(h.lastStatus, dedupKey)
 	if !same {
-		h.lastStatus = payload
+		h.lastStatus = dedupKey
+		payload, _ := json.Marshal(map[string]any{
+			"type":    "backend_status",
+			"epoch":   snapEpoch,
+			"seq":     mySeq,
+			"pair_id": pairIDVal,
+			"status":  status,
+		})
 		// Hold h.mu while writing to h.out (lock order h.mu -> h.outMu) so an
 		// earlier status check can never interleave its write after a newer one.
 		_ = h.send(payload)
