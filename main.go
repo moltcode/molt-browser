@@ -90,7 +90,7 @@ Global flags
   --timeout S     seconds to wait for the extension (default 60)
 `
 
-var boolFlags = map[string]bool{"focus": true, "allow-active": true, "clear": true, "submit": true, "all": true, "json": true, "help": true, "no-page": true}
+var boolFlags = map[string]bool{"focus": true, "allow-active": true, "clear": true, "submit": true, "all": true, "json": true, "help": true, "no-page": true, "stdin": true}
 
 type args struct {
 	pos   []string
@@ -512,16 +512,23 @@ func postGrantRequest(grantURL string, body []byte) (*http.Response, error) {
 	return client.Do(req)
 }
 
+func hasAgentStatusAuth() bool {
+	return (os.Getenv("MOLTCODE_SESSION_ID") != "" && os.Getenv("MOLT_BROWSER_LEASE") != "") ||
+		os.Getenv("MOLTCODE_AUTH_TOKEN") != ""
+}
+
 func notConnectedSummary() (string, *backendStatus) {
-	if bs, ok := queryLocalBackendStatus(nil, nil, true); ok {
-		if bs.Code == "not_connected_here" || bs.Code == "waiting_for_allow" {
-			text := strings.TrimSpace(bs.Message + " " + bs.Fix)
-			return fmt.Sprintf("%s: %s", bs.Code, text), &bs
+	if hasAgentStatusAuth() {
+		if bs, ok := queryLocalBackendStatus(nil, nil, true); ok {
+			if bs.Code == "not_connected_here" || bs.Code == "waiting_for_allow" {
+				text := strings.TrimSpace(bs.Message + " " + bs.Fix)
+				return fmt.Sprintf("%s: %s", bs.Code, text), &bs
+			}
+			if bs.MachineName != "" {
+				return fmt.Sprintf("the Molt Chrome extension is not connected on %s. Open Chrome on %s with the extension installed (molt-browser setup shows how), click Connect, then click Allow in the Molt app.", bs.MachineName, bs.MachineName), &bs
+			}
+			return "the Molt Chrome extension is not connected. Open Chrome with the extension installed (molt-browser setup shows how), then retry.", &bs
 		}
-		if bs.MachineName != "" {
-			return fmt.Sprintf("the Molt Chrome extension is not connected on %s. Open Chrome on %s with the extension installed (molt-browser setup shows how), click Connect, then click Allow in the Molt app.", bs.MachineName, bs.MachineName), &bs
-		}
-		return "the Molt Chrome extension is not connected. Open Chrome with the extension installed (molt-browser setup shows how), then retry.", &bs
 	}
 	return "the Molt Chrome extension is not connected. Open Chrome with the extension installed (molt-browser setup shows how), then retry.", nil
 }
@@ -591,19 +598,28 @@ func runStatus(a args) {
 	var bs backendStatus
 	if bsResp, bsErr := request("backend_status", nil, "", 2*time.Second); bsErr == nil && bsResp.OK {
 		_ = json.Unmarshal(bsResp.Result, &bs)
-		if !bs.Usable && (os.Getenv("MOLT_BROWSER_LEASE") != "" || os.Getenv("MOLTCODE_AUTH_TOKEN") != "") {
+		if !bs.Usable && hasAgentStatusAuth() {
 			if direct, ok := queryLocalBackendStatus(hello.Paired, nil, true); ok && (bs.Code == "verifying_connection" || len(direct.ConnectedMachines) > 0) {
 				bs = direct
 			}
 		}
-	} else if direct, ok := queryLocalBackendStatus(hello.Paired, nil, true); ok {
-		bs = direct
+	} else if hasAgentStatusAuth() {
+		if direct, ok := queryLocalBackendStatus(hello.Paired, nil, true); ok {
+			bs = direct
+		} else {
+			bs = backendStatus{
+				Usable:  false,
+				Code:    "molt_not_running",
+				Message: "The Molt app did not confirm this Chrome connection.",
+				Fix:     "Open the Molt app on this computer; Chrome reconnects automatically.",
+			}
+		}
 	} else {
 		bs = backendStatus{
 			Usable:  false,
-			Code:    "molt_not_running",
-			Message: "The Molt app did not confirm this Chrome connection.",
-			Fix:     "Open the Molt app on this computer; Chrome reconnects automatically.",
+			Code:    "host_update_required",
+			Message: "The local Molt browser bridge did not report backend status.",
+			Fix:     "Restart Chrome or update the Molt app on this computer so the matching browser bridge runs.",
 		}
 	}
 	if update == updateRequired {
@@ -672,11 +688,9 @@ func runWatch(a args) {
 }
 
 func runPairing(cmd string, rest []string, a args) {
-	if len(rest) != 1 {
-		fatalf("usage: molt-browser %s <json|token|--stdin>", cmd)
-	}
-	arg := rest[0]
-	if arg == "--stdin" || arg == "-" {
+	var arg string
+	switch {
+	case a.has("stdin") && len(rest) == 0:
 		raw, err := readStdinLineOrEOF()
 		if err != nil {
 			fatalf("reading %s payload from stdin: %v", cmd, err)
@@ -685,6 +699,19 @@ func runPairing(cmd string, rest []string, a args) {
 		if arg == "" {
 			fatalf("empty %s payload on stdin", cmd)
 		}
+	case len(rest) == 1 && rest[0] == "-":
+		raw, err := readStdinLineOrEOF()
+		if err != nil {
+			fatalf("reading %s payload from stdin: %v", cmd, err)
+		}
+		arg = strings.TrimSpace(string(raw))
+		if arg == "" {
+			fatalf("empty %s payload on stdin", cmd)
+		}
+	case len(rest) == 1 && !a.has("stdin"):
+		arg = rest[0]
+	default:
+		fatalf("usage: molt-browser %s <json|token|--stdin>", cmd)
 	}
 	var params map[string]any
 	method := "unpair"

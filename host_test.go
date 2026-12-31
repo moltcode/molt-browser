@@ -11,9 +11,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -638,5 +640,212 @@ func TestDelayedStatusVerdictFromOlderPairingGenerationIsDropped(t *testing.T) {
 	st, _ := msgs[0]["status"].(map[string]any)
 	if st["usable"] != false {
 		t.Fatalf("expected pair-B usable=false, got %+v", st)
+	}
+}
+
+func TestDelayedConnectedVerdictNeverOverwritesNewerSignedOutVerdictForSamePairing(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("MOLT_DATA_DIR", dir)
+	t.Setenv("MOLT_BROWSER_BACKEND_URL", "")
+
+	var callNum atomic.Int64
+	firstEntered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := callNum.Add(1)
+		if n == 1 {
+			close(firstEntered)
+			<-releaseFirst
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"usable":true,"code":"connected","message":"Connected"}`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"usable":false,"code":"molt_signed_out","message":"Molt is signed out"}`))
+	}))
+	defer srv.Close()
+
+	_, portStr, _ := net.SplitHostPort(strings.TrimPrefix(srv.URL, "http://"))
+	_ = os.WriteFile(filepath.Join(dir, "local_backend.json"), []byte(`{"port":`+portStr+`}`), 0o600)
+
+	var outBuf bytes.Buffer
+	host := newHostState(&outBuf)
+	hello := helloPayload{
+		Version:  "0.4.6",
+		Protocol: 3,
+		Paired:   &helloPaired{PairID: "pair-same", Kid: "k1", UserID: "u1"},
+	}
+	host.hello = sanitizeHello(hello)
+	host.parsed = hello
+	host.proof = &helloPaired{PairID: "pair-same", Kid: "k1", StatusToken: "tok-1", UserID: "u1"}
+	host.extEpoch = 1
+	host.authGen = 1
+	host.supportsStatusPush = true
+
+	firstDone := make(chan struct{})
+	go func() {
+		defer close(firstDone)
+		host.syncBackendStatus(true)
+	}()
+
+	<-firstEntered
+
+	// Newer status check for the EXACT SAME pairing sees Molt signed out and finishes first.
+	host.syncBackendStatus(true)
+
+	// Older Connected HTTP response completes late: MUST NOT overwrite the newer molt_signed_out verdict!
+	close(releaseFirst)
+	<-firstDone
+
+	raw := outBuf.Bytes()
+	var msgs []map[string]any
+	for len(raw) >= 4 {
+		n := binary.LittleEndian.Uint32(raw[:4])
+		raw = raw[4:]
+		var m map[string]any
+		if err := json.Unmarshal(raw[:n], &m); err != nil {
+			t.Fatal(err)
+		}
+		msgs = append(msgs, m)
+		raw = raw[n:]
+	}
+	if len(msgs) != 1 {
+		t.Fatalf("expected only the newer molt_signed_out verdict to be delivered, got %d: %+v", len(msgs), msgs)
+	}
+	st, _ := msgs[0]["status"].(map[string]any)
+	if st["usable"] != false || st["code"] != "molt_signed_out" {
+		t.Fatalf("expected final verdict molt_signed_out (usable=false), got %+v", st)
+	}
+}
+
+func TestCliConnectAndUnpairStdinFlagsDeliverToBridge(t *testing.T) {
+	if os.Getenv("MOLT_TEST_SUBPROC") == "cli_pairing" {
+		os.Args = append([]string{os.Args[0]}, strings.Split(os.Getenv("MOLT_TEST_CLI_ARGS"), " ")...)
+		main()
+		return
+	}
+
+	// 1. Direct parseArgs verification on exact commands Molt sends (`connect --stdin` and `unpair --stdin`).
+	for _, cmd := range []string{"connect", "unpair"} {
+		a, err := parseArgs([]string{cmd, "--stdin"})
+		if err != nil {
+			t.Fatalf("parseArgs([%q, \"--stdin\"]) failed: %v", cmd, err)
+		}
+		if len(a.pos) != 1 || a.pos[0] != cmd || !a.has("stdin") {
+			t.Fatalf("unexpected parsed args for %s --stdin: %+v", cmd, a)
+		}
+	}
+
+	// 2. Real subprocess end-to-end delivery over bridge.sock for both `connect --stdin` and `unpair --stdin`.
+	dir, err := os.MkdirTemp("/tmp", "mb-stdin-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+
+	host := fakeExtension(t, 3)
+	sock := filepath.Join(dir, "bridge.sock")
+	host.sockPath = sock
+	if err := host.claimSocket(sock); err != nil {
+		t.Fatal(err)
+	}
+	defer host.releaseSocket()
+
+	for _, tc := range []struct {
+		cliArgs string
+		stdin   string
+		want    string
+	}{
+		{
+			cliArgs: "connect --stdin",
+			stdin:   `{"request_id":"req-1","kid":"k1","public_key":"pk1","token":"t1","status_token":"st-secret"}` + "\n",
+			want:    `"echo":"connect_accept"`,
+		},
+		{
+			cliArgs: "unpair --stdin",
+			stdin:   "signed-revoke-jwt\n",
+			want:    `"echo":"unpair"`,
+		},
+	} {
+		cmd := exec.Command(os.Args[0], "-test.run=TestCliConnectAndUnpairStdinFlagsDeliverToBridge")
+		cmd.Env = append(os.Environ(),
+			"MOLT_TEST_SUBPROC=cli_pairing",
+			"MOLT_TEST_CLI_ARGS="+tc.cliArgs,
+			"MOLT_PLUGIN_STATE_DIR="+dir,
+			"MOLT_BROWSER_HOST_DIRS="+filepath.Join(dir, "hosts"),
+			"HOME="+dir,
+		)
+		cmd.Stdin = strings.NewReader(tc.stdin)
+		out, runErr := cmd.CombinedOutput()
+		if runErr != nil {
+			t.Fatalf("subprocess %q failed (%v): %s", tc.cliArgs, runErr, string(out))
+		}
+		if !strings.Contains(string(out), tc.want) {
+			t.Fatalf("subprocess %q output %q did not contain %q", tc.cliArgs, string(out), tc.want)
+		}
+	}
+}
+
+func TestCrossProcessSocketTakeoverNeverUnlinksWinningProfilesSocket(t *testing.T) {
+	if os.Getenv("MOLT_TEST_SUBPROC") == "sock_claim_release" {
+		sock := os.Getenv("MOLT_TEST_SOCK")
+		h := newHostState(io.Discard)
+		h.sockPath = sock
+		p := helloPayload{Version: "0.4.6", Protocol: 3, Paired: &helloPaired{PairID: "child", Kid: "kc", UserID: "u1"}}
+		h.hello = sanitizeHello(p)
+		h.parsed = p
+		h.proto = 3
+		_ = h.claimSocket(sock)
+		time.Sleep(3 * time.Millisecond)
+		h.releaseSocket()
+		return
+	}
+
+	dir, err := os.MkdirTemp("/tmp", "mb-xproc-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	sock := filepath.Join(dir, "bridge.sock")
+
+	for round := 0; round < 10; round++ {
+		cmd := exec.Command(os.Args[0], "-test.run=TestCrossProcessSocketTakeoverNeverUnlinksWinningProfilesSocket")
+		cmd.Env = append(os.Environ(),
+			"MOLT_TEST_SUBPROC=sock_claim_release",
+			"MOLT_TEST_SOCK="+sock,
+		)
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		// Wait briefly for child to claim `sock`, then take over in parent while child releases!
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, stErr := os.Lstat(sock); stErr == nil {
+				break
+			}
+			time.Sleep(500 * time.Microsecond)
+		}
+
+		winner := newHostState(io.Discard)
+		winner.sockPath = sock
+		wp := helloPayload{Version: "0.4.6", Protocol: 3, Paired: &helloPaired{PairID: "parent-win", Kid: "kp", UserID: "u1"}}
+		winner.hello = sanitizeHello(wp)
+		winner.parsed = wp
+		winner.proto = 3
+		if err := winner.claimSocket(sock); err != nil {
+			t.Fatalf("round %d parent claimSocket: %v", round, err)
+		}
+		if err := cmd.Wait(); err != nil {
+			t.Fatalf("round %d child wait: %v", round, err)
+		}
+
+		if _, stErr := os.Lstat(sock); stErr != nil {
+			t.Fatalf("round %d: cross-process child releaseSocket unlinked parent winner's socket: %v", round, stErr)
+		}
+		if !existingSocketPaired(sock) {
+			t.Fatalf("round %d: parent winner socket not answering hello", round)
+		}
+		winner.releaseSocket()
 	}
 }

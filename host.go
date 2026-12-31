@@ -120,6 +120,8 @@ type hostState struct {
 	proof              *helloPaired
 	extEpoch           int64
 	authGen            uint64
+	nextStatusSeq      uint64
+	appliedStatusSeq   uint64
 	supportsStatusPush bool
 	proto              int
 	helloCh            chan struct{}
@@ -524,6 +526,7 @@ func (h *hostState) readExtension(r io.Reader) {
 			h.extEpoch = msg.Epoch
 			h.supportsStatusPush = true
 			h.authGen++
+			h.appliedStatusSeq = h.nextStatusSeq
 			h.lastStatus = nil
 			h.mu.Unlock()
 			// Never log proof contents.
@@ -542,6 +545,7 @@ func (h *hostState) readExtension(r io.Reader) {
 				h.proof = nil
 			}
 			h.authGen++
+			h.appliedStatusSeq = h.nextStatusSeq
 			h.lastStatus = nil
 			pushStatus := h.supportsStatusPush
 			h.mu.Unlock()
@@ -785,23 +789,27 @@ func queryLocalBackendStatus(paired *helloPaired, reqProof *pendingConnectProof,
 
 func (h *hostState) syncBackendStatus(force bool) {
 	h.mu.Lock()
-	canPush := h.supportsStatusPush
-	h.mu.Unlock()
-	if !canPush {
+	if !h.supportsStatusPush {
+		h.mu.Unlock()
 		return
 	}
+	h.nextStatusSeq++
+	mySeq := h.nextStatusSeq
+	h.mu.Unlock()
 
 	status, snapGen, snapEpoch, snapPairID := h.queryBackendStatusSnapshot(false)
 
 	// If Molt restarted while Chrome was waiting for Allow, re-arm the pending
 	// connect request so the new Molt backend's `watch` receives it automatically.
 	h.mu.Lock()
-	// Discard delayed / out-of-order HTTP verdicts when the extension's pairing
-	// generation moved forward while our status request was in flight.
-	if h.authGen != snapGen || !h.supportsStatusPush {
+	// Discard delayed / out-of-order HTTP verdicts when either the extension's
+	// pairing generation moved forward OR a newer status check started after this
+	// one has already completed (e.g. a newer signed-out verdict for the same pairing).
+	if h.authGen != snapGen || !h.supportsStatusPush || mySeq < h.appliedStatusSeq {
 		h.mu.Unlock()
 		return
 	}
+	h.appliedStatusSeq = mySeq
 	if h.connect != nil && h.connect.delivered && time.Now().Before(h.connect.expiresAt) {
 		if status.Code != "molt_not_running" && !status.PendingRequest && time.Since(h.connect.deliveredAt) > 3*time.Second {
 			h.connect.delivered = false
